@@ -1,0 +1,45 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  client:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        dsh: [0.3.0-rc.4]
+        include:
+          - {os: ubuntu-latest, dsh: next}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: 24}
+      - run: npm test
+      - run: npm install -g --ignore-scripts pnpm@11.28.5 @deepseek-ai/dsh@${{ matrix.dsh }}
+      - run: node test/smoke.mjs
+  server:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: 24}
+      - run: sudo systemctl start ssh
+      - run: sudo bash install.sh
+      - run: npm install -g --ignore-scripts pnpm@11.28.5 @deepseek-ai/dsh@0.3.0-rc.4
+      - run: node test/smoke.mjs "$(sudo dslink address 2>/dev/null | sed 's/^[^:]*:/127.0.0.1:/')"
+      - name: Upgrade keeps devices, uninstall removes the program
+        run: |
+          before=$(sudo dslink list)
+          sudo bash install.sh
+          test "$before" = "$(sudo dslink list)"
+          sudo bash install.sh --uninstall --purge
+          ! id dshlab && ! id dshlink && test ! -e /opt/dsh-link

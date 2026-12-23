@@ -1,0 +1,24 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: 24}
+      - run: npm test
+      - name: Build packages
+        run: |
+          test "v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
+          tar -czf dslink.tar.gz install.sh package.json cordis.patch.yml plugin server LICENSE THIRD_PARTY.md
+          mkdir dslink && cp -r package.json cordis.patch.yml plugin LICENSE THIRD_PARTY.md dslink/
+          zip -qr dslink-client.zip dslink
+          sha256sum install.sh dslink.tar.gz dslink-client.zip > SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" install.sh dslink.tar.gz dslink-client.zip SHA256SUMS --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

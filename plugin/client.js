@@ -1,0 +1,406 @@
+window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
+  const R=require('react'),h=R.createElement,{createPortal}=require('react-dom')
+  const {useState:state,useEffect:effect,useRef:ref}=R
+  const parentOrigin=location.protocol==='dsh-app:'?'dsh-app://app':location.origin
+  const ns='dsh-link/v2'
+  async function api(op='status',to,address,allow){
+    const r=await fetch('api/dsh-link',{method:'POST',headers:{'content-type':'application/json','x-link-action':'1'},body:JSON.stringify({op,to,address,allow,parent:parentOrigin})})
+    if(!r.ok)throw Error('HTTP '+r.status)
+    return r.json()
+  }
+  // This half runs inside the target's own DSH. Only navigation crosses the frame boundary.
+  function remote(ctx,origin){
+    const reply=data=>window.parent.postMessage({ns,...data},origin)
+    const style=document.createElement('style')
+    style.textContent=`
+      [data-slot="root"] > :first-child{grid-template-columns:0px minmax(0,1fr) var(--link-right,0px)!important}
+      [data-slot="root"] > :first-child > :has(>[data-slot="sidebar"]), [data-sidebar-mask]{display:none!important}
+      [data-slot="sidebar.settings"],[data-slot="sidebar.footer.action"]{display:none!important}
+    `
+    document.head.append(style)
+    const layout=document.querySelector('[data-slot="root"] > :first-child')
+    const observe=new MutationObserver(()=>{
+      const right=layout.style.gridTemplateColumns.match(/minmax\(0px, (\d+px)\)$/)?.[1]||'0px'
+      if(layout.style.getPropertyValue('--link-right')!==right)layout.style.setProperty('--link-right',right)
+    })
+    if(layout)observe.observe(layout,{attributes:true,attributeFilter:['style']})
+    let last,selectedWorkspace,selectedSession,transfer,active=true,watch
+    function current(){
+      const sessions=ctx.get('sessions')?.list.getSnapshot().byId||{}
+      const row=Object.values(sessions).find(s=>s.retainedBy?.mainView>0)
+      const ws=ctx.get('workspaces')?.list.getSnapshot().items.find(w=>w.sessionIds.includes(row?.id))
+      return {sid:row?.id,ws}
+    }
+    function sync(){
+      if(!last||!selectedWorkspace)return
+      const {sid,ws}=current()
+      if(!ws||!sid||selectedSession===sid)return
+      if(transfer)transfer.abort()
+      selectedWorkspace=ws.workspaceId
+      selectedSession=sid
+      reply({result:true,seq:last,workspace:selectedWorkspace,title:ws.title,path:ws.path,session:sid})
+    }
+    async function receive(event){
+      if(event.source!==window.parent||event.origin!==origin||event.data?.ns!==ns)return
+      const {cmd,seq,workspace,session,path}=event.data
+      if(cmd==='ping')return ready()
+      if(cmd==='upload'){
+        const {file}=event.data
+        if(seq!==last || selectedWorkspace!==workspace || !(file instanceof File)||transfer||current().ws?.workspaceId!==workspace){
+          reply({seq,upload:'当前项目已变化，请重新选择文件。'})
+          return
+        }
+        const controller=new AbortController()
+        transfer=controller
+        try{
+          const response=await fetch('api/dsh-link-upload',{
+            method:'POST',headers:{'x-workspace-id':workspace,'x-link-action':'1','x-file-name':encodeURIComponent(file.name),'content-type':'application/octet-stream'},
+            body:file,signal:controller.signal
+          })
+          if(!response.ok)throw Error()
+          const saved=await response.json()
+          reply({seq,upload:'已上传 · '+saved.name})
+        }catch{reply({seq,upload:'上传失败，请检查文件名、权限与连接。'})}
+        finally{transfer=undefined}
+        return
+      }
+      if(cmd!=='navigate'||last===seq)return
+      transfer?.abort();selectedWorkspace=null;last=seq
+      try{
+        const ws=ctx.get('workspaces'),nav=ctx.get('uiWorkspace')
+        const item=path?await ws.create({path}):ws.list.getSnapshot().items.find(w=>w.workspaceId===workspace)
+        if(!item || last!==seq)throw Error()
+        let selected=session
+        if(session){
+          if(!item.sessionIds.includes(session))throw Error()
+          nav.openSession(session)
+        }else await nav.openWorkspace(item.workspaceId,id=>{selected=id})
+        if(last===seq){
+          selectedWorkspace=item.workspaceId
+          selectedSession=selected
+          if(!watch)watch=ctx.get('sessions').list.subscribe(()=>queueMicrotask(sync))
+        }
+        if(last===seq)reply({result:true,seq,workspace:item.workspaceId,title:item.title,path:item.path,session:selected})
+      }catch{reply({result:false,seq})}
+    }
+    function ready(){
+      if(!active)return
+      if(ctx.get('workspaces')?.list.getSnapshot()?.phase==='ready' && ctx.get('sessions')?.list.getSnapshot()?.phase==='ready' && ctx.get('uiWorkspace'))reply({ready:true})
+    }
+    window.addEventListener('message',receive)
+    ready()
+    return ()=>{active=false;watch?.();transfer?.abort();observe.disconnect();style.remove();window.removeEventListener('message',receive)}
+  }
+  const paths={
+    upload:'M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5',
+    folder:'M2 6a2 2 0 0 1 2-2h5l3 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z',
+    opened:'M3 18V6a2 2 0 0 1 2-2h4l3 3h7a2 2 0 0 1 2 2M2 20l2-10h19l-3 10z',
+    plus:'M5 12h14M12 5v14',
+    add:'M3 19V6a2 2 0 0 1 2-2h4l3 3h8v4M3 19h9m6-6v8m-4-4h8',
+    sync:'M20 11a8 8 0 1 0-2 6M20 5v6h-6',
+    settings:'M3 7h5m4 0h9M3 17h10m4 0h4M8 7a2 2 0 1 0 4 0a2 2 0 1 0-4 0m5 10a2 2 0 1 0 4 0a2 2 0 1 0-4 0',
+    down:'m6 9 6 6 6-6',right:'m9 6 6 6-6 6',close:'M5 5l14 14M5 19 19 5',
+    cloud:'M6 18a4.5 4.5 0 0 1-.5-9A6.5 6.5 0 0 1 18 9a4.5 4.5 0 0 1 0 9Z'
+  }
+  function icon(id,w=16){return h('svg',{width:w,height:w,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',strokeWidth:1.7,strokeLinecap:'round',strokeLinejoin:'round','aria-hidden':true},h('path',{d:paths[id]}))}
+  const action=(label,id,onClick)=>h('button',{className:'dl-icon',title:label,'aria-label':label,onClick},icon(id))
+  const text=(s)=>h('span',{className:'dl-text'},s)
+  function age(t){
+    const n=Math.max(0,Math.floor((Date.now()-t)/60000))
+    return n<1?'刚刚':n<60?n+' 分钟':n<1440?Math.floor(n/60)+' 小时':Math.floor(n/1440)+' 天'
+  }
+  const css=`
+  .dl{--muted:var(--dsw-alias-label-tertiary,#84878d);--hover:var(--dsw-alias-interactive-bg-hover,#8882);font:inherit;color:var(--dsw-alias-label-primary,inherit);min-width:0}
+  .dl button{background:none;font:inherit;color:inherit;cursor:pointer;padding:0;border:0;display:flex;align-items:center;text-align:left;gap:7px;min-width:0}
+  .dl svg{flex:none}
+  .dl button:focus-visible{outline:2px solid #5582ff;outline-offset:-2px}
+  .dl-list{margin:7px 0 26px;flex:none}
+  .dl-row,.dl-title,.dl-bar{display:flex;align-items:center;gap:4px}
+  .dl-row,.dl-title{padding:0 4px 0 var(--dsh-sidebar-row-padding,10px);min-height:34px;border-radius:var(--dsw-radius-md,8px)}
+  .dl-title{height:36px;color:var(--muted);font-size:14px;padding-right:0;margin-right:-2px}
+  .dl .dl-icon{height:27px;width:27px;justify-content:center;flex:none;border-radius:6px;color:var(--dsw-alias-label-secondary,inherit)}
+  body:has(.dl-shell) [data-slot="sidebar.workspaces"] [aria-selected="true"]{background:transparent!important}
+  body:has(.dl-shell) [data-slot="sidebar.workspaces"] [class*="_folderActive"]{color:var(--dsw-alias-label-tertiary)!important}
+  .dl-row:hover,.dl button.dl-icon:hover,.dl .dl-on{background:var(--hover)}
+  .dl-row>button:first-child,.dl-title>button:first-child{flex:1;align-self:stretch}
+  .dl-row>button:first-child>svg{color:var(--muted)}
+  .dl-row[data-current] button:first-child svg,.dl-live{color:var(--dsw-alias-state-business-primary,#477fff)}
+  .dl-text{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .dl small{font-size:12px;color:var(--muted);white-space:nowrap;max-width:45%;overflow:hidden;text-overflow:ellipsis}
+  .dl-session{padding-left:calc(var(--dsh-sidebar-row-padding,10px) + 23px);padding-right:9px}
+  .dl-path{padding:6px 10px;font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+  .dl .dl-more{font-size:12px;margin:4px 0 6px 34px;color:var(--muted)}
+  .dl-shell{position:fixed;right:0;bottom:0;top:0;display:flex;flex-direction:column;background:var(--dsw-specific-main-fill,Canvas);z-index:90;color:CanvasText}
+  .dl-bar{height:41px;flex:none;padding:0 14px;gap:9px;border-bottom:1px solid #8883;font-size:13px;-webkit-app-region:drag}
+  .dl-bar button,.dl-bar span{-webkit-app-region:no-drag}
+  .dl-shell iframe{border:0;flex:1;min-height:0;width:100%;background:Canvas}
+  .dl-mask{position:absolute;inset:41px 0 0;background:Canvas;display:grid;place-content:center;justify-items:center;gap:15px;font-size:14px}
+  .dl-dialog{position:fixed;inset:0;background:#0005;display:grid;place-items:center;z-index:10001}
+  .dl-box{box-shadow:0 18px 70px #0003;color:CanvasText;background:Canvas;border-radius:18px;padding:22px;width:min(430px,90vw);display:grid;gap:14px;font-size:14px;max-height:85vh;overflow:auto}
+  .dl-box input,.dl-box select,.dl button.dl-button{border:1px solid #8885;border-radius:8px;padding:8px 12px;color:inherit;font:inherit;background:transparent;min-width:0}
+  .dl button.dl-primary{background:#3864da;color:white;justify-content:center}
+  .dl-box p{margin:0;line-height:1.6;overflow-wrap:anywhere}
+  .dl-box .dl-bar{padding:0;height:32px;border:0}
+  .dl-msg{color:#c6633c}
+  [data-slot="sidebar.workspaces"]:has(+.dl-list)>div{max-height:min(58cqh,calc(100cqh - 92px))!important}
+  `
+  function Panel({target,close,success}){
+    const [url,setUrl]=state(''),[error,fail]=state(''),[done,finish]=state(0)
+    const frame=ref(),shell=ref(),latest=ref(target),ack=ref(0),picker=ref(),pinned=ref()
+    const [transfer,report]=state('')
+    function chooseFile(e){
+      const file=e.target.files?.[0]
+      e.target.value=''
+      if(!file||pinned.current!==latest.current)return
+      if(file.size>8*1024*1024){report('超过单文件 8 MiB 上限');return}
+      report('上传中…')
+      frame.current.contentWindow.postMessage({ns,cmd:'upload',seq:target.seq,workspace:target.workspace,file},new URL(url).origin)
+    }
+    effect(()=>{
+      if(!transfer)return
+      const timer=setTimeout(()=>report(transfer==='上传中…'?'上传超时，请核对远程目录':''),transfer==='上传中…'?90000:5000)
+      return ()=>clearTimeout(timer)
+    },[transfer])
+    latest.current=target
+    effect(()=>{
+      let active=true
+      api('embed',target.host).then(v=>{if(active){if(v.url)setUrl(v.url);else fail('无法连接主机')}}).catch(()=>{if(active)fail('连接失败')})
+      return ()=>{active=false}
+    },[target.host])
+    effect(()=>{
+      const side=document.querySelector('[data-slot="sidebar"]')?.parentElement
+      const position=()=>{shell.current.style.left=Math.max(0,side?.getBoundingClientRect().right||0)+'px'}
+      const ro=new ResizeObserver(position)
+      if(side)ro.observe(side)
+      position()
+      const local=e=>{
+        if(e.target.closest('[data-slot="sidebar"]')&&!e.target.closest('.dl'))close()
+      }
+      document.addEventListener('pointerdown',local,true)
+      return ()=>{ro.disconnect();document.removeEventListener('pointerdown',local,true)}
+    },[])
+    effect(()=>{
+      if(!url)return
+      fail('');report('')
+      const origin=new URL(url).origin
+      const send=(cmd,extra)=>frame.current?.contentWindow?.postMessage({ns,cmd,...extra},origin)
+      const listen=e=>{
+        if(e.origin!==origin||e.source!==frame.current?.contentWindow||e.data?.ns!==ns)return
+        const msg=e.data
+        if(msg.seq===target.seq&&typeof msg.upload==='string'){report(msg.upload);return}
+        if(msg.ready && ack.current!==target.seq)send('navigate',target)
+        if(msg.seq!==target.seq||typeof msg.result!=='boolean')return
+        ack.current=msg.seq
+        clearInterval(timer)
+        clearTimeout(timeout)
+        if(msg.result){
+          finish(msg.seq)
+          success(msg)
+        }else fail('打开失败，请检查远端路径或刷新会话列表。')
+      }
+      const ping=()=>send('ping')
+      const timer=setInterval(ping,350)
+      const timeout=setTimeout(()=>{clearInterval(timer);fail('等待远程工作区超时，请检查主机版本与连接。')},90000)
+      window.addEventListener('message',listen)
+      ping()
+      return ()=>{clearInterval(timer);clearTimeout(timeout);window.removeEventListener('message',listen)}
+    },[url,target.seq])
+    return createPortal(h('section',{className:'dl dl-shell',ref:shell,'aria-label':'远程会话'},
+      h('header',{className:'dl-bar'},icon('cloud',17),h('strong',null,target.host),h('small',null,'/'),
+        h('span',{className:'dl-text',title:target.pathLabel},target.title||target.path),transfer&&h('small',{title:transfer,role:'status'},transfer),
+        h('input',{type:'file',hidden:true,ref:picker,onChange:chooseFile}),
+        done===target.seq&&h('button',{style:{fontSize:13},disabled:transfer==='上传中…',title:'从本机上传到当前远程项目根目录，最多 8 MiB',onClick:()=>{pinned.current=target;picker.current.click()}},icon('upload',15),'上传到项目'),
+        h('small',null,'远程执行'),action('返回本机','close',close)),
+      url&&h('iframe',{ref:frame,title:'远程工作区 · '+target.host,src:url,referrerPolicy:'no-referrer',sandbox:'allow-scripts allow-same-origin allow-forms allow-downloads'}),
+      (error||done!==target.seq)&&h('div',{className:'dl-mask'},error||'正在打开远程工作区…',
+        h('button',{className:'dl-button',onClick:close},'返回本机'))),document.body)
+  }
+
+  function Settings(){
+    const [info,set]=state({}),[address,edit]=state(''),[busy,working]=state(false),[notice,note]=state(''),[time,stamp]=state('')
+    const initialized=ref(false),serial=ref(0)
+    async function check(save=false){
+      const n=++serial.current
+      try{
+        const s=await api(save?'configure':'settings',null,address)
+        if(n!==serial.current)return
+        set(s)
+        if(!initialized.current||save&&!s.issue){edit(s.address||'');initialized.current=true}
+        if(s.issue)note(s.issue)
+        stamp(new Date().toLocaleTimeString())
+      }catch{if(n===serial.current)note('无法读取本机连接状态')}
+    }
+    effect(()=>{
+      if(busy)return
+      check()
+      const t=setInterval(()=>check(),5000)
+      return ()=>clearInterval(t)
+    },[busy])
+    async function save(){
+      note('');working(true)
+      await check(true)
+      working(false)
+    }
+    async function copy(value){
+      try{await navigator.clipboard.writeText(value);note('已复制')}
+      catch{note('请选中文本后手动复制')}
+    }
+    if(info.remote)return h('p',null,'请在本机 DSH 设置中管理连接。')
+    const status=info.self?'已连接 · '+info.self:info.error||(info.pub||info.managed?'连接中…':'尚未配置')
+    const button=(label,fn,primary=false)=>h('button',{className:'dl-button'+(primary?' dl-primary':''),disabled:busy,onClick:fn},label)
+    const card={display:'grid',gap:12,border:'1px solid #8884',borderRadius:13,padding:18,minWidth:0}
+    const field={boxSizing:'border-box',width:'100%',background:'transparent',color:'inherit',font:'inherit',padding:'9px 12px',borderRadius:8,border:'1px solid #8886'}
+    const line={display:'flex',alignItems:'center',gap:12,justifyContent:'space-between',flexWrap:'wrap'}
+    return h('div',{className:'dl',style:{display:'grid',padding:'16px 4px 42px',gap:18,fontSize:14,lineHeight:1.6}},
+      h('style',null,css),
+      h('div',{style:line},h('strong',{style:{fontSize:20}},'DSLINK'),h('span',{role:'status',style:{color:info.self?'#119270':'inherit'}},'● '+status)),
+      h('div',{style:card},
+        h('strong',null,'服务端地址'),
+        info.managed?h('div',null,'当前实例使用外部 SSH 配置。保留已有密钥和连接。'):
+        h(R.Fragment,null,
+          h('input',{'aria-label':'服务端地址',style:field,placeholder:'粘贴服务端安装后显示的连接地址',value:address,disabled:busy,onChange:e=>edit(e.target.value)}),
+          h('div',{style:{opacity:.72}},info.pinned?'已固定服务器指纹，指纹不符会拒绝连接。':'连接地址由服务端命令 dslink address 显示，形如 主机:端口#指纹。只填 主机:端口 时，首次连接会信任并记录指纹。'),
+          h('div',{style:line},button(busy?'正在保存…':info.pub?'保存并重新连接':'生成密钥并连接',save,true),
+            h('span',null,info.pub?'沿用本机密钥，重新连接会关闭共享':'私钥仅保存在本机'))),
+        h('div',{style:{opacity:.72}},'每 5 秒检测一次 · '+(time||'检测中'))),
+      info.pub&&h('div',{style:card},h('div',{style:line},h('strong',null,'设备公钥'),button('复制公钥',()=>copy(info.pub))),
+        h('textarea',{readOnly:true,value:info.pub,rows:3,'aria-label':'设备公钥',style:{...field,fontFamily:'monospace',resize:'vertical',wordBreak:'break-all'}}),
+        info.self?h('div',null,'可访问的主机 · '+(info.hosts.join('、')||'暂无在线主机')):
+        h(R.Fragment,null,h('div',null,'请在服务端以管理员身份执行登记命令。登记成功后，本机会自动重连。'),
+          button('复制服务端登记命令',()=>copy("dslink register '"+info.pub+"'")))),
+      notice&&h('div',{role:'status'},notice))
+  }
+  function Entry({wide}){
+    const [data,set]=state({}),[catalogs,catalog]=state({}),[dialog,show]=state(''),[err,fail]=state('')
+    const [mount,place]=state(null),[target,select]=state(null),[fold,collapse]=state({}),[more,expand]=state({})
+    const [destination,choose]=state(''),[path,edit]=state(''),[rev,refresh]=state(0)
+    const seq=ref(0),current=ref(null)
+    current.current=target
+    function close(){select(null)}
+    const hosts=data.hosts||[]
+    const ids=hosts.join(',')
+    const reload=()=>refresh(v=>v+1)
+    effect(()=>{
+      const find=()=>place(document.querySelector('[data-slot="sidebar.workspaces"]')?.parentElement)
+      find()
+      const ro=new MutationObserver(()=>{if(!document.querySelector('.dl-list'))find()})
+      const side=document.querySelector('[data-slot="sidebar"]')
+      if(side)ro.observe(side,{childList:true,subtree:true})
+      return ()=>ro.disconnect()
+    },[wide])
+    effect(()=>{
+      let ok=true,t
+      async function update(){
+        try{
+          const s=await api()
+          if(!ok)return
+          set(s)
+          if(current.current&&!s.hosts?.includes(current.current.host))close()
+        }catch{if(ok){set({error:'未连接本机插件'});close()}}
+        if(ok)t=setTimeout(update,5000)
+      }
+      update()
+      return ()=>{ok=false;clearTimeout(t)}
+    },[])
+    effect(()=>{
+      let ok=true,t
+      async function load(){
+        await Promise.all(hosts.map(async host=>{
+          let rows
+          try{rows=(await api('catalog',host)).workspaces}catch{}
+          if(ok)catalog(old=>({...old,[host]:rows||null}))
+        }))
+        if(ok)t=setTimeout(load,document.hidden?45000:15000)
+      }
+      load()
+      return ()=>{ok=false;clearTimeout(t)}
+    },[ids,rev])
+    function go(host,w,session,dir){
+      const next={seq:++seq.current,host,workspace:w?.id,session,title:w?.title,pathLabel:w?.path,path:dir}
+      select(next)
+      show('');fail('')
+    }
+    function success(m){
+      select(old=>old&&old.seq===m.seq?{...old,session:m.session,workspace:m.workspace,title:m.title,pathLabel:m.path,path:undefined}:old)
+      reload()
+    }
+    async function act(op,to){
+      try{
+        const s=await api(op,to)
+        if(s.error)fail(s.error)
+        else{set(s);show('');fail('');if(to===current.current?.host)close()}
+      }catch{fail('操作失败，请重试')}
+    }
+    async function permit(ids){
+      set(old=>({...old,allow:ids}))
+      try{
+        const s=await api('allow',null,undefined,ids)
+        if(s.error)fail(s.error)
+        else{set(s);fail('')}
+      }catch{fail('保存失败，请重试')}
+    }
+    if(data.remote)return h('span',{style:{fontSize:12}},wide?'远程执行':'↗')
+    const allowed=data.allow||[],clients=data.clients||[]
+    const candidates=[...new Set([...allowed,...clients])].filter(id=>id!==data.self)
+    const change=k=>collapse(old=>({...old,[k]:!old[k]}))
+    const projects=hosts.flatMap(host=>{
+      const rows=catalogs[host]
+      if(!rows?.length)return [h('div',{className:'dl-path',key:host},host+' · '+(rows===null?'读取失败，请检查插件版本':rows?'尚未添加目录':'正在读取…'))]
+      return rows.map(w=>{
+        const key=host+'/'+w.id
+        const chosen=target?.host===host&&target.workspace===w.id
+        const list=w.sessions
+        const visible=more[key]?list:list.filter((s,i)=>i<5||(chosen&&s.id===target.session))
+        return h('div',{key,'data-remote-host':host},
+          h('div',{className:'dl-row','data-current':chosen?'':undefined},
+            h('button',{title:host+' · '+w.path,onClick:()=>list.length?change(key):go(host,w),'aria-expanded':!fold[key]},
+              icon(fold[key]?'folder':'opened'),text(w.title==='default-workspace'?'默认工作区':w.title),h('small',null,host)),
+            action('新建远程会话 · '+w.title,'plus',()=>go(host,w))),
+          !fold[key]&&visible.map(s=>h('div',{key:s.id,className:'dl-row dl-session'+(chosen&&target.session===s.id?' dl-on':'')},
+            h('button',{onClick:()=>go(host,w,s.id),title:s.title,'aria-current':chosen&&target.session===s.id?'page':undefined},
+              s.running&&h('span',{className:'dl-live'},'●'),text(s.title),h('small',null,age(s.time))))),
+          !fold[key]&&list.length>5&&h('button',{className:'dl-more',onClick:()=>expand(old=>({...old,[key]:!old[key]}))},more[key]?'收起':'全部 '+list.length+' 条会话'))
+      })
+    })
+    const header=h('div',{className:'dl-title'},
+      h('button',{'aria-expanded':!fold.all,onClick:()=>change('all')},'远程工作区',icon(fold.all?'right':'down',13)),
+      action('刷新远程项目','sync',reload),action('连接与共享','settings',()=>show('manage')),
+      action('添加远程目录','add',()=>{choose(hosts[0]||'');edit('');show('add')}))
+    const empty=h('div',{className:'dl-path'},data.error||(data.self?'暂无可访问的在线主机':'等待 SSH 连接…'))
+    const list=wide&&mount&&createPortal(h('section',{className:'dl dl-list','aria-label':'远程工作区'},header,!fold.all&&(projects.length?projects:empty)),mount)
+    const btn=(label,onClick,primary)=>h('button',{className:'dl-button'+(primary?' dl-primary':''),onClick},label)
+    const modal=dialog&&createPortal(h('div',{className:'dl dl-dialog',onClick:()=>show('')},
+      h('div',{className:'dl-box',role:'dialog','aria-modal':true,onClick:e=>e.stopPropagation()},
+        h('div',{className:'dl-bar'},h('strong',{className:'dl-text'},dialog==='add'?'添加远程目录':'连接与共享'),action('关闭','close',()=>show(''))),
+        dialog==='add'?(hosts.length?h(R.Fragment,null,
+          h('select',{'aria-label':'远程主机',value:destination,onChange:e=>choose(e.target.value)},...hosts.map(id=>h('option',{value:id,key:id},id))),
+          h('input',{autoFocus:true,'aria-label':'远程目录',placeholder:'远程已有目录的绝对路径',value:path,onChange:e=>edit(e.target.value)}),
+          h('p',null,'该目录须已在目标主机上存在。添加后会打开远端会话。'),
+          btn('添加并打开',()=>{if(path.trim()&&hosts.includes(destination))go(destination,null,null,path.trim())},true)):empty):
+        h(R.Fragment,null,
+          h('p',null,data.self?'本机 · '+data.self+'　在线 '+data.online.length+' 台':data.error||'正在连接'),
+          ...(data.opened||[]).map(host=>h('div',{key:host,className:'dl-bar'},text(host),btn('断开',()=>act('close',host)))),
+          candidates.length?h('div',{role:'group','aria-label':'允许访问本机的设备',style:{display:'grid',gap:8}},
+            h('p',null,'允许访问本机的设备。开启共享后，勾选的设备可完全控制本机 DSH。'),
+            candidates.map(id=>h('label',{key:id,style:{display:'flex',gap:8,alignItems:'center'}},
+              h('input',{type:'checkbox',checked:allowed.includes(id),onChange:e=>permit(e.target.checked?[...allowed,id]:allowed.filter(x=>x!==id))}),
+              text(id),!clients.includes(id)&&h('small',null,'离线')))):
+            h('p',null,'没有其他设备在线。让另一台设备连接同一服务端后，可在这里授权它访问本机。'),
+          data.sharing?h(R.Fragment,null,h('p',null,'正在访问 · '+(data.active?.join('、')||'无')),btn('停止共享',()=>act('stop'))):
+          dialog==='confirm'?h(R.Fragment,null,h('p',{className:'dl-msg'},'这些设备将获得当前 DSH 实例的完整权限，包括所有项目、文件、命令和浏览器工具。'),btn('确认共享整个实例',()=>act('start'),true)):
+            data.allow?.length?btn('开启本机共享…',()=>show('confirm')):null),
+        err&&h('p',{className:'dl-msg'},err))),document.body)
+    return h(R.Fragment,null,h('style',null,css),list,modal,
+      target&&h(Panel,{key:target.host,target,close,success}),
+      (!wide||!mount||data.sharing)&&h('div',{className:'dl'},h('button',{onClick:()=>show('manage'),title:'连接与共享',className:'dl-row'},icon('cloud'),wide&&(data.sharing?'正在共享本机':'远程工作区'))))
+  }
+  return {inject:['slots'],apply(ctx){
+    const parent=window.parent!==window&&sessionStorage.getItem('dsh-link-parent')
+    if(parent){
+      ctx.effect(()=>remote(ctx,parent),'dsh-link: embedded workspace')
+      return
+    }
+    ctx.slots.inject('settings.section',()=>ctx.slots.register({name:'settings.section',id:'dslink',order:26,label:()=> 'DSLINK'},Settings))
+    ctx.slots.inject('sidebar.footer.action',()=>ctx.slots.register({name:'sidebar.footer.action',id:'dsh-link',order:100,label:'远程工作区'},Entry))
+  }}
+}})

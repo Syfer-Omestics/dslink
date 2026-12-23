@@ -1,0 +1,25 @@
+[Unit]
+Description=DSLINK cloud workspace
+Wants=network-online.target
+After=network-online.target dsh-link.service
+[Service]
+User=dshlab
+WorkingDirectory=/home/dshlab/projects
+Environment=PATH=/opt/dsh-link/bin:/usr/local/bin:/usr/bin:/bin
+Environment=DSH_HOME=/home/dshlab/.dsh
+# DSH unpacks native modules before loading them, which fails where /tmp is mounted noexec.
+Environment=NARB_NATIVE_CACHE_DIR=/home/dshlab/.cache/dsh-native
+ExecStart=/opt/dsh-link/bin/dsh web --no-open --host 127.0.0.1 --port 0
+# The startup line on stdout carries a login token, so it never reaches the journal.
+StandardOutput=null
+StandardError=journal
+Restart=always
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/home/dshlab
+InaccessiblePaths=-/home/dshlink -/root
+[Install]
+WantedBy=multi-user.target

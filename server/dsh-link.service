@@ -1,0 +1,16 @@
+[Unit]
+Description=DSLINK relay
+After=network.target
+[Service]
+User=dshlink
+RuntimeDirectory=dsh-link
+RuntimeDirectoryMode=0700
+ExecStart=/opt/dsh-link/bin/node /opt/dsh-link/hub/hub.mjs serve
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+[Install]
+WantedBy=multi-user.target

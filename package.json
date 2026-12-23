@@ -1,0 +1,24 @@
+{
+  "name": "dsh-dslink",
+  "version": "0.4.0",
+  "displayName": "DSLINK",
+  "description": "DSLINK · 用自己的服务器连接多台 DSH，共享工作区与会话",
+  "license": "MIT",
+  "type": "module",
+  "repository": "github:Syfer-Omestics/dslink",
+  "homepage": "https://github.com/Syfer-Omestics/dslink#readme",
+  "keywords": ["dsh-plugin", "deepseek-harness", "dsh", "ssh", "self-hosted", "remote-workspace"],
+  "main": "./plugin/index.js",
+  "exports": {
+    ".": "./plugin/index.js",
+    "./client": "./plugin/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": ["plugin", "cordis.patch.yml", "THIRD_PARTY.md"],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": { "platform": "web" }
+  },
+  "engines": { "dsh": ">=0.3.0-rc.4 <0.4.0", "node": ">=24" },
+  "scripts": { "test": "node --test test/*.test.mjs" }
+}

@@ -216,7 +216,8 @@ main() {
   fi
 
   if [[ $join ]]; then
-    printf '\n还差一步。在中心服务器上运行：\n\n  sudo dslink register --host '\''%s'\''\n\n登记后，已连接的客户端会在几秒内看到 %s。\n为它配置模型：sudo dslink model\n' "$(cat "$link/key.pub")" "$name"
+    name=$(awk '{print $3}' "$link/key.pub")
+    printf '\n工作区已启动。若尚未登记，请在中心服务器上运行：\n\n  sudo dslink register --host '\''%s'\''\n\n登记后，已连接的客户端会在几秒内看到 %s。\n为它配置模型：sudo dslink model\n' "$(cat "$link/key.pub")" "$name"
     return
   fi
   if [[ $relay_only = 0 ]]; then

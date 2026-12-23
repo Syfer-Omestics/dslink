@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # DSLINK server installer and updater. Run it again to upgrade.
-#   sudo bash install.sh [--name NAME] [--join ADDRESS] [--relay-only]
+#   sudo bash install.sh [--workspace] [--name NAME] [--join ADDRESS]
 #   sudo bash install.sh --uninstall [--purge]
 set -euo pipefail
 
@@ -26,9 +26,10 @@ add_user() {
 usage() {
   cat <<'TXT'
 用法：sudo bash install.sh [选项]
-  --name 名称      这台工作区主机在客户端显示的名称，默认 cloud
-  --join 连接地址  把这台机器作为额外的工作区主机，接入已有的 DSLINK 中心
-  --relay-only     只安装中转，不安装云端工作区
+  （默认）         只安装中转。服务器转发密文，看不到内容，也不保存会话
+  --workspace      同时在这台服务器上运行一个云端工作区，它的项目和会话保存在服务器上
+  --name 名称      工作区在客户端显示的名称，默认 cloud
+  --join 连接地址  把这台机器作为工作区主机，接入已有的 DSLINK 中心
   --uninstall      卸载程序，保留工作区数据
   --purge          与 --uninstall 同用，一并删除 /home/dshlab 下的全部数据
 TXT
@@ -78,6 +79,29 @@ install_dsh() {
     "pnpm@$pnpm_version" "@deepseek-ai/dsh@$dsh_version" >"$base/install.log" 2>&1 || { tail -5 "$base/install.log" >&2; die "DSH 安装失败，完整日志在 $base/install.log"; }
 }
 
+# Signs in once through the public SSH service with a throwaway key, which proves that clients can.
+check_login() {
+  local probe=dslink-install-check key=$work/check out
+  ssh-keygen -q -t ed25519 -N '' -C "$probe" -f "$key"
+  dslink register --host "$(cat "$key.pub")" >/dev/null || die '无法登记设备，请检查 /home/dshlink/.ssh/authorized_keys'
+  for _ in 1 2 3 4 5; do
+    out=$(timeout 10 ssh -F none -T -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o ConnectTimeout=5 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+      -i "$key" -p "$port" dshlink@127.0.0.1 </dev/null 2>"$work/check.log" || true)
+    [[ $out == *'"op":"list"'* ]] && break
+    sleep 1
+  done
+  dslink remove "$probe" >/dev/null || true
+  [[ $out == *'"op":"list"'* ]] && return
+  tail -n 6 "$work/check.log" >&2
+  explain_ssh
+}
+explain_ssh() {
+  journalctl -u ssh -u sshd --since "@$since" -n 8 -o cat --no-pager >&2 || true
+  echo '相关的 SSH 服务配置：' >&2
+  "$sshd" -T -C user=dshlink,host=localhost,addr=127.0.0.1 2>/dev/null | grep -Ei '^(allowusers|allowgroups|denyusers|denygroups|pubkeyauthentication|authorizedkeysfile|authenticationmethods|forcecommand)' >&2 || true
+  die '请允许用户 dshlink 使用公钥登录，然后重新运行安装脚本'
+}
+
 # One device identity for this workspace, created once and kept across upgrades.
 setup_workspace() {
   install -d -m700 -o dshlab -g dshlab "$home/projects" "$link"
@@ -98,9 +122,10 @@ setup_workspace() {
 install_plugin() {
   local manifest=$home/.dsh/profiles/web/package.json old
   rm -rf "$base/plugin.new"
-  install -d "$base/plugin.new/plugin"
+  install -d "$base/plugin.new/plugin" "$base/plugin.new/server"
   install -m644 "$src/package.json" "$src/cordis.patch.yml" "$base/plugin.new/"
   install -m644 "$src"/plugin/* "$base/plugin.new/plugin/"
+  install -m644 "$src/server/wire.js" "$src/server/relay.js" "$base/plugin.new/server/"
   rm -rf "$base/plugin"
   mv "$base/plugin.new" "$base/plugin"
   for old in dsh-link-workspaces dslink; do
@@ -133,13 +158,14 @@ uninstall() {
 }
 
 main() {
-  local name=cloud join='' relay_only=0 remove=0 purge=0 sshd sshd_config online='' port key src work hub_changed=0 since
+  local name=cloud join='' workspace=0 remove=0 purge=0 sshd sshd_config online='' port key src work file hub_changed=0 since
   local args=("$@")
   while (($#)); do
     case $1 in
       --name) name=${2:?--name 需要一个名称}; shift;;
       --join) join=${2:?--join 需要中心的连接地址}; shift;;
-      --relay-only) relay_only=1;;
+      --workspace) workspace=1;;
+      --relay-only) ;; # the default since 0.5.0
       --uninstall) remove=1;;
       --purge) purge=1;;
       -h|--help) usage; return;;
@@ -152,7 +178,6 @@ main() {
   if [[ $remove = 1 ]]; then uninstall; return; fi
   [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$ ]] || die '名称只能包含字母、数字、- 和 _'
   [[ -z $join || $join =~ ^(\[[0-9a-fA-F:]+\]|[A-Za-z0-9][A-Za-z0-9.-]*):[0-9]+#[A-Za-z0-9+/]{68}$ ]] || die '--join 需要完整的连接地址，请在中心服务器运行 dslink address 获取'
-  [[ -z $join || $relay_only = 0 ]] || die '--join 与 --relay-only 不能同时使用'
   for tool in curl tar flock runuser ssh ssh-keygen sha256sum pgrep useradd; do command -v $tool >/dev/null || die "缺少命令 $tool，请先安装"; done
 
   src=$(cd "$(dirname "${BASH_SOURCE[0]:-/nonexistent/x}")" 2>/dev/null && pwd || true)
@@ -165,6 +190,9 @@ main() {
   if [[ -z $join && ! -e /etc/systemd/system/dsh-link.service && -x $base/bin/node && -e $link/config.json ]]; then
     join=$(as_ws node -p 'const c=JSON.parse(require("fs").readFileSync(process.argv[1]));c.address&&c.hostKey&&!c.address.startsWith("127.0.0.1:")?c.address+"#"+c.hostKey:""' "$link/config.json")
   fi
+
+  # A workspace that is already here stays, with everything in it.
+  if [[ $join || -e /etc/systemd/system/dsh-workspace.service ]]; then workspace=1; fi
 
   if [[ -z $join ]]; then
     sshd=$(PATH=$PATH:/usr/sbin:/sbin command -v sshd) || die '没有安装 OpenSSH 服务端（openssh-server）'
@@ -179,11 +207,13 @@ main() {
 
   install -d "$base" "$base/hub"
   install_node
-  id dshlab &>/dev/null || [[ $relay_only = 1 ]] || add_user dshlab
+  id dshlab &>/dev/null || [[ $workspace = 0 ]] || add_user dshlab
   install -m644 "$src/server/dslink.mjs" "$base/hub/dslink.mjs"
   install -m755 "$src/server/dslink" /usr/local/bin/dslink
-  cmp -s "$src/server/hub.mjs" "$base/hub/hub.mjs" && cmp -s "$src/server/wire.js" "$base/hub/wire.js" || hub_changed=1
-  install -m644 "$src/server/hub.mjs" "$src/server/wire.js" "$base/hub/"
+  for file in hub.mjs relay.js wire.js; do
+    cmp -s "$src/server/$file" "$base/hub/$file" || hub_changed=1
+    install -m644 "$src/server/$file" "$base/hub/"
+  done
 
   if [[ -z $join ]]; then
     id dshlink &>/dev/null || add_user dshlink
@@ -192,7 +222,7 @@ main() {
     if command -v restorecon >/dev/null; then restorecon -R /home/dshlink/.ssh || true; fi
     install -m644 "$src/server/dsh-link.service" /etc/systemd/system/
   fi
-  if [[ $relay_only = 0 ]]; then
+  if [[ $workspace = 1 ]]; then
     install_dsh
     say '配置云端工作区'
     if [[ $join ]]; then setup_workspace "${join%%#*}" "${join#*#}"
@@ -210,7 +240,7 @@ main() {
     systemctl enable --quiet dsh-link
     if [[ $hub_changed = 1 ]] || ! systemctl is-active --quiet dsh-link; then systemctl restart dsh-link; fi
   fi
-  if [[ $relay_only = 0 ]]; then
+  if [[ $workspace = 1 ]]; then
     systemctl enable --quiet dsh-workspace
     systemctl restart dsh-workspace
   fi
@@ -220,7 +250,7 @@ main() {
     printf '\n工作区已启动。若尚未登记，请在中心服务器上运行：\n\n  sudo dslink register --host '\''%s'\''\n\n登记后，已连接的客户端会在几秒内看到 %s。\n为它配置模型：sudo dslink model\n' "$(cat "$link/key.pub")" "$name"
     return
   fi
-  if [[ $relay_only = 0 ]]; then
+  if [[ $workspace = 1 ]]; then
     # The workspace signs in through the public SSH service, so this also proves clients can.
     for _ in $(seq 60); do
       online=$(journalctl -u dsh-link --since "@$since" -o cat --no-pager 2>/dev/null || true)
@@ -234,17 +264,15 @@ main() {
       fi
       echo '工作区未能通过 SSH 连上中转。SSH 报错：' >&2
       as_ws ssh -v -F none -T -o BatchMode=yes -o ConnectTimeout=5 -o IdentitiesOnly=yes -o UserKnownHostsFile="$link/hub-hosts" -i "$link/key" -p "$port" dshlink@127.0.0.1 </dev/null 2>&1 | tail -n 6 >&2 || true
-      journalctl -u ssh -u sshd --since "@$since" -n 8 -o cat --no-pager >&2 || true
-      echo '相关的 SSH 服务配置：' >&2
-      "$sshd" -T -C user=dshlink,host=localhost,addr=127.0.0.1 2>/dev/null | grep -Ei '^(allowusers|allowgroups|denyusers|denygroups|pubkeyauthentication|authorizedkeysfile|authenticationmethods|forcecommand)' >&2 || true
-      die '请允许用户 dshlink 使用公钥登录，然后重新运行安装脚本'
+      explain_ssh
     fi
-  fi
+  else check_login; fi
 
   printf '\n\033[1mDSLINK 已就绪\033[0m\n\n1. 在 DSH 的「插件 → 添加插件」中粘贴：\n     https://github.com/%s\n2. 打开「设置 → DSLINK」，填入连接地址：\n     ' "$repo"
   dslink address
   printf '3. 点「生成密钥并连接」，再把页面上的登记命令粘贴到这台服务器运行。\n'
-  [[ $relay_only = 1 ]] || printf '\n首次使用请配置云端工作区的模型：sudo dslink model\n'
+  if [[ $workspace = 1 ]]; then printf '\n首次使用请配置云端工作区的模型：sudo dslink model\n'
+  else printf '\n服务器只转发密文，不保存会话。需要一台不关机的云端工作区时，加 --workspace 重新运行。\n'; fi
 }
 
 main "$@"

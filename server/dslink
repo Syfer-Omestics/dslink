@@ -2,7 +2,7 @@
 set -eu
 if [ "$(id -u)" != 0 ]; then echo '请使用 root 或 sudo 运行 dslink' >&2; exit 1; fi
 run() { flock /opt/dsh-link/hub/dslink.lock /opt/dsh-link/bin/node /opt/dsh-link/hub/dslink.mjs "$@"; }
-if [ "${1:-}" = model ] && [ -t 0 ]; then
+if [ "${1:-}" = model ] && [ -t 0 ] && [ -e /etc/systemd/system/dsh-workspace.service ]; then
   # The key is read here so it never appears in the shell history or the process list.
   printf 'API Key（输入时不显示）：' >&2
   trap 'stty echo' EXIT INT TERM

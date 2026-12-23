@@ -37,7 +37,13 @@ jobs:
       - uses: actions/setup-node@v5
         with: {node-version: 24}
       - run: sudo systemctl start ssh
-      - run: sudo bash install.sh
+      - name: The default install relays only and stores nothing
+        run: |
+          sudo bash install.sh
+          if id dshlab || systemctl cat dsh-workspace; then exit 1; fi
+          test -z "$(sudo dslink list)"
+      - name: Add a cloud workspace
+        run: sudo bash install.sh --workspace
       - run: npm install -g --ignore-scripts pnpm@11.28.5 @deepseek-ai/dsh@0.3.0-rc.4
       - run: node test/smoke.mjs "$(sudo dslink address 2>/dev/null | sed 's/^[^:]*:/127.0.0.1:/')"
       - name: The model key stays private, even where /home has default ACLs

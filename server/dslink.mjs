@@ -63,6 +63,7 @@ const readWorkspace=path=>asWorkspace('if [ -e "$1" ]; then cat "$1"; fi',path)
 const writeWorkspace=(path,text)=>asWorkspace('set -e; umask 077; : >"$1.new"; chmod 600 "$1.new"; cat >"$1.new"; mv "$1.new" "$1"',path,text)
 const managed='# 由 dslink model 生成，重新运行该命令会覆盖\n'
 function model([url,id,context='128000']){
+  check(existsSync('/etc/systemd/system/dsh-workspace.service'),'这台服务器没有云端工作区。如需安装，请加 --workspace 重新运行安装脚本')
   const key=readFileSync(0,'utf8').trim()
   check(/^[\x21-\x7e]{8,512}$/.test(key)&&!/['"\\`$#]/.test(key),'API Key 格式无效')
   const patch=dshHome+'/cordis.patch.yml',current=readWorkspace(patch)

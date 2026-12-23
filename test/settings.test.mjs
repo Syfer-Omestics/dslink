@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {mkdtemp,readFile,realpath,rm,stat,writeFile} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {configure,endpoint,publicInfo,saveAllow,sshArgs} from '../plugin/pair.js'
+import {configure,endpoint,publicInfo,sshArgs,update} from '../plugin/pair.js'
 import {uploadRoute} from '../plugin/upload.js'
 const temp=async t=>{
  const dir=await realpath(await mkdtemp(join(tmpdir(),'dslink-settings-')))
@@ -27,24 +27,29 @@ test('first save creates one private key, later saves keep it and never touch ex
  assert.deepEqual(first.allow,[])
  if(process.platform!=='win32')for(const f of ['key','config.json'])assert.equal((await stat(join(dir,'link',f))).mode&0o777,0o600)
  assert(sshArgs(path,first).includes('StrictHostKeyChecking=accept-new'))
- const pinned=await configure(path,'hub.example.com:2200#'+hostKey,{...first,allow:['phone']})
+ const pins={phone:'a'.repeat(40)}
+ const pinned=await configure(path,'hub.example.com:2200#'+hostKey,{...first,allow:['phone'],pins})
  assert.equal(publicInfo(path,pinned).pub,pub)
- assert.deepEqual(pinned.allow,['phone'])
+ assert.deepEqual([pinned.allow,pinned.pins],[['phone'],pins])
+ const moved=await configure(path,'new-name.example.com:2200#'+hostKey,pinned)
+ assert.deepEqual([moved.allow,moved.pins],[['phone'],pins],'the same server under another address')
+ await configure(path,'hub.example.com:2200',pinned)
  assert.equal(await known(),'[hub.example.com]:2200 ssh-ed25519 '+hostKey+'\n')
  assert(sshArgs(path,pinned).includes('StrictHostKeyChecking=yes'))
  assert.equal((await configure(path,'hub.example.com:2200',pinned)).hostKey,hostKey,'the shown address keeps the pin')
- assert.equal((await configure(path,'other.example.com',pinned)).hostKey,undefined)
+ const other=await configure(path,'other.example.com',pinned)
+ assert.deepEqual([other.hostKey,other.allow,other.pins],[undefined,[],undefined],'names on another server may be other devices')
  await configure(path,'other.example.com#'+hostKey,pinned)
  assert.equal(await known(),'other.example.com ssh-ed25519 '+hostKey+'\n')
  await assert.rejects(configure(path,'other:22',undefined),/未覆盖/)
  await rm(join(dir,'link','key.pub'))
  await assert.rejects(configure(path,'other:22',{alias:'workspace-hub'}),/保留原设置/)
 })
-test('saving the allowlist preserves every other setting',async t=>{
+test('changing one setting preserves every other one, also when two change at once',async t=>{
  const path=join(await temp(t),'config.json')
  await writeFile(path,'{"alias":"workspace-hub","sshConfig":"/x","allow":["a"],"share":true}')
- assert.deepEqual(await saveAllow(path,['b','c']),{alias:'workspace-hub',sshConfig:'/x',allow:['b','c'],share:true})
- assert.deepEqual(JSON.parse(await readFile(path)),{alias:'workspace-hub',sshConfig:'/x',allow:['b','c'],share:true})
+ await Promise.all([update(path,{allow:['b','c']}),update(path,{pins:{b:'1'}})])
+ assert.deepEqual(JSON.parse(await readFile(path)),{alias:'workspace-hub',sshConfig:'/x',allow:['b','c'],share:true,pins:{b:'1'}})
 })
 test('uploads follow the connection that is live now, not the one present at startup',async t=>{
  const root=await temp(t)

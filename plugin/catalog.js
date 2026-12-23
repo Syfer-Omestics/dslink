@@ -15,13 +15,13 @@ export function catalogRows(workspaces, archived, items) {
   }))
 }
 
-// Same authenticated, fixed-destination tunnel as the Web client, without opening a browser.
+// Same encrypted, fixed-destination tunnel as the Web client, without opening a browser.
 export function readCatalog(dial) {
   const id=randomBytes(16).toString('hex')
   return new Promise((resolve,reject)=>{
     const req=http.request({path:'/api/dsh-link',method:'POST',headers:{
       host:'127.0.0.1',connection:'close','content-type':'application/json','x-link-action':'1','x-dsh-link':id
-    },createConnection:()=>dial(id),signal:AbortSignal.timeout(12000)},res=>{
+    },createConnection:dial(id),signal:AbortSignal.timeout(12000)},res=>{
       let size=0
       const chunks=[]
       res.on('error',reject).on('data',b=>{

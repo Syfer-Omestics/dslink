@@ -5,7 +5,7 @@ import {mkdir,readFile,rename,writeFile} from 'node:fs/promises'
 import {dirname,join} from 'node:path'
 import {randomBytes} from 'node:crypto'
 import {isIP} from 'node:net'
-import {validId} from './wire.js'
+import {validId} from '../server/wire.js'
 const execute=promisify(execFile)
 // host[:port][#key]. The optional key is the server's ed25519 SSH host key, printed by `dslink address`.
 export function endpoint(value){
@@ -44,11 +44,16 @@ export async function configure(path,value,config){
   }
   if(!existsSync(key)||!publicInfo(path,config).pub)throw Error('设备密钥不完整，已保留原文件')
   if(hostKey)await writeFile(join(dir,'hub-hosts'),(port===22?host:'['+host+']:'+port)+' ssh-ed25519 '+hostKey+'\n',{mode:0o600})
-  return save(path,{alias:'workspace-hub',address,hostKey,allow:(config?.allow||[]).filter(validId),share:false})
+  // Device names belong to one server, so nothing granted to a name carries over to another server.
+  const known=address===config?.address||!!hostKey&&hostKey===config?.hostKey
+  return save(path,{alias:'workspace-hub',address,hostKey,allow:known?(config.allow||[]).filter(validId):[],pins:known?config.pins:undefined,share:false})
 }
-// Rewrites only the allowlist, so externally managed SSH settings survive.
-export async function saveAllow(path,allow){
-  return save(path,{...JSON.parse(await readFile(path,'utf8')),allow})
+// Rewrites only the given settings, one change at a time, so externally managed SSH settings survive.
+let queue=Promise.resolve()
+export function update(path,change){
+  const run=queue.then(async()=>save(path,{...JSON.parse(await readFile(path,'utf8')),...change}))
+  queue=run.catch(()=>{})
+  return run
 }
 export function sshArgs(path,{address,hostKey}){
   const {host,port}=endpoint(address)

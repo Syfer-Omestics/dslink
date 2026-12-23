@@ -3,8 +3,8 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
   const {useState:state,useEffect:effect,useRef:ref}=R
   const parentOrigin=location.protocol==='dsh-app:'?'dsh-app://app':location.origin
   const ns='dsh-link/v2'
-  async function api(op='status',to,address,allow){
-    const r=await fetch('api/dsh-link',{method:'POST',headers:{'content-type':'application/json','x-link-action':'1'},body:JSON.stringify({op,to,address,allow,parent:parentOrigin})})
+  async function api(op='status',fields){
+    const r=await fetch('api/dsh-link',{method:'POST',headers:{'content-type':'application/json','x-link-action':'1'},body:JSON.stringify({op,...fields,parent:parentOrigin})})
     if(!r.ok)throw Error('HTTP '+r.status)
     return r.json()
   }
@@ -142,9 +142,11 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
   .dl-box p{margin:0;line-height:1.6;overflow-wrap:anywhere}
   .dl-box .dl-bar{padding:0;height:32px;border:0}
   .dl-msg{color:#c6633c}
+  .dl button:disabled{opacity:.55;cursor:default}
+  .dl-code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.06em}
   [data-slot="sidebar.workspaces"]:has(+.dl-list)>div{max-height:min(58cqh,calc(100cqh - 92px))!important}
   `
-  function Panel({target,close,success}){
+  function Panel({target,lost,close,success}){
     const [url,setUrl]=state(''),[error,fail]=state(''),[done,finish]=state(0)
     const frame=ref(),shell=ref(),latest=ref(target),ack=ref(0),picker=ref(),pinned=ref()
     const [transfer,report]=state('')
@@ -164,7 +166,7 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
     latest.current=target
     effect(()=>{
       let active=true
-      api('embed',target.host).then(v=>{if(active){if(v.url)setUrl(v.url);else fail('无法连接主机')}}).catch(()=>{if(active)fail('连接失败')})
+      api('embed',{to:target.host}).then(v=>{if(active){if(v.url)setUrl(v.url);else fail('无法连接主机')}}).catch(()=>{if(active)fail('连接失败')})
       return ()=>{active=false}
     },[target.host])
     effect(()=>{
@@ -206,23 +208,65 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
       return ()=>{clearInterval(timer);clearTimeout(timeout);window.removeEventListener('message',listen)}
     },[url,target.seq])
     return createPortal(h('section',{className:'dl dl-shell',ref:shell,'aria-label':'远程会话'},
-      h('header',{className:'dl-bar'},icon('cloud',17),h('strong',null,target.host),h('small',null,'/'),
-        h('span',{className:'dl-text',title:target.pathLabel},target.title||target.path),transfer&&h('small',{title:transfer,role:'status'},transfer),
+      h('header',{className:'dl-bar'},icon('cloud',17),h('strong',null,target.name),h('small',null,'/'),
+        h('span',{className:'dl-text',title:target.pathLabel},target.title||target.path),lost?h('small',{className:'dl-msg',role:'status'},'连接中断，正在重新连接…'):transfer&&h('small',{title:transfer,role:'status'},transfer),
         h('input',{type:'file',hidden:true,ref:picker,onChange:chooseFile}),
         done===target.seq&&h('button',{style:{fontSize:13},disabled:transfer==='上传中…',title:'从本机上传到当前远程项目根目录，最多 8 MiB',onClick:()=>{pinned.current=target;picker.current.click()}},icon('upload',15),'上传到项目'),
-        h('small',null,'远程执行'),action('返回本机','close',close)),
-      url&&h('iframe',{ref:frame,title:'远程工作区 · '+target.host,src:url,referrerPolicy:'no-referrer',sandbox:'allow-scripts allow-same-origin allow-forms allow-downloads'}),
+        h('small',{title:'内容只在两台设备上解密'},(target.via==='lan'?'局域网':'公网中转')+' · 端到端加密'),action('返回本机','close',close)),
+      url&&h('iframe',{ref:frame,title:'远程工作区 · '+target.name,src:url,referrerPolicy:'no-referrer',sandbox:'allow-scripts allow-same-origin allow-forms allow-downloads'}),
       (error||done!==target.seq)&&h('div',{className:'dl-mask'},error||'正在打开远程工作区…',
         h('button',{className:'dl-button',onClick:close},'返回本机'))),document.body)
   }
 
+  const card={display:'grid',gap:12,border:'1px solid #8884',borderRadius:13,padding:18,minWidth:0}
+  const field={boxSizing:'border-box',width:'100%',background:'transparent',color:'inherit',font:'inherit',padding:'9px 12px',borderRadius:8,border:'1px solid #8886'}
+  const line={display:'flex',alignItems:'center',gap:12,justifyContent:'space-between',flexWrap:'wrap'}
+  const soft={opacity:.72}
+  // Local network: this computer as a server, servers nearby, and the devices that belong together.
+  function Lan({lan,act,busy}){
+    const [codes,enter]=state({}),[address,edit]=state(''),[manual,open]=state(false),[sure,ask]=state('')
+    if(lan.error)return h('div',{style:card},h('strong',null,'局域网'),h('div',{className:'dl-msg'},lan.error))
+    const {members,nearby,servers,pairing}=lan,online=members.filter(m=>m.online).length
+    const button=(label,onClick,primary,off)=>h('button',{className:'dl-button'+(primary?' dl-primary':''),disabled:busy||off,onClick},label)
+    const confirm=(key,label,again,run)=>button(sure===key?again:label,()=>{if(sure===key){ask('');run()}else ask(key)})
+    const ready=v=>(v||'').replace(/[^a-z0-9]/gi,'').length===8
+    const join=(key,to)=>h('div',{style:{display:'flex',gap:8,flexWrap:'wrap'}},
+      h('input',{className:'dl-code','aria-label':'配对码',placeholder:'对方显示的配对码',value:codes[key]||'',disabled:busy,maxLength:12,autoComplete:'off',spellCheck:false,
+        style:{...field,width:190},onChange:e=>enter({...codes,[key]:e.target.value.toUpperCase()}),
+        onKeyDown:e=>{if(e.key==='Enter'&&ready(codes[key])&&to)act('lan-join',{to,code:codes[key]})}}),
+      button(members.length?'合并网络':'加入',()=>act('lan-join',{to,code:codes[key]}),true,!ready(codes[key])||!to))
+    return h('div',{style:card},
+      h('div',{style:line},h('strong',null,'局域网'),h('span',{role:'status',style:online?{color:'#119270'}:soft},members.length?'● 在线 '+online+' / '+members.length+' 台':lan.running?'● 等待设备加入':'未加入')),
+      h('div',{style:soft},'同一网络里的电脑可以直接互连，不需要公网服务器。配对后的设备互为远程工作区，可以打开彼此的全部项目并执行命令，重启后保持。'),
+      h('div',{style:line},h('span',null,'把这台电脑作为本地服务端'),
+        h('button',{className:'dl-button'+(lan.serve?'':' dl-primary'),role:'switch','aria-checked':lan.serve,'aria-label':'本地服务端',disabled:busy,onClick:()=>act('lan-serve',{on:!lan.serve})},lan.serve?'关闭':'开启')),
+      lan.running&&(pairing?h('div',{style:{display:'grid',gap:6}},
+          h('div',{style:line},h('span',{className:'dl-code',style:{fontSize:26,fontWeight:600},'aria-label':'配对码'},pairing.code),button('换一个',()=>act('lan-code'))),
+          h('div',{style:soft},'在另一台电脑的「设置 → DSLINK」中查找附近的服务端，选择 '+lan.name+' 并输入配对码。'+Math.max(1,Math.ceil((pairing.until-Date.now())/60000))+' 分钟内有效，可连续添加多台。'))
+        :h('div',{style:line},h('span',{style:soft},'添加新设备需要配对码'),button('生成配对码',()=>act('lan-code')))),
+      lan.running&&lan.addresses.length>0&&h('div',{style:soft},'本机地址 '+lan.addresses.join('、')),
+      servers.length>1&&h('div',null,servers.length+' 台本地服务端已自动合并为一个网络：'+servers.map(x=>x.name).join('、')+'。关闭其中任意一台，其余设备仍保持互连。'),
+      nearby.map(n=>h('div',{key:n.id,style:{display:'grid',gap:8,borderTop:'1px solid #8883',paddingTop:12}},
+        h('div',null,h('strong',null,n.name),h('span',{style:soft},members.length?'　另一个局域网网络。合并后，两边的所有设备互相可见。':'　附近的本地服务端')),
+        h('small',{className:'dl-code',style:{maxWidth:'none'}},'验证码 '+n.code),join(n.id,n.id))),
+      manual&&h('div',{style:{display:'grid',gap:8,borderTop:'1px solid #8883',paddingTop:12}},
+        h('input',{'aria-label':'对方地址',style:field,placeholder:'对方显示的本机地址，例如 192.168.1.5',value:address,disabled:busy,onChange:e=>edit(e.target.value)}),join('manual',address.trim())),
+      h('div',{style:{...line,justifyContent:'flex-start'}},button(lan.searching?'正在查找…':'查找附近的服务端',()=>act('lan-find'),false,lan.searching),
+        button(manual?'收起':'手动输入地址',()=>open(!manual))),
+      lan.searching&&!nearby.length&&h('div',{style:soft},'没有看到对方时，请确认它已开启本地服务端，且两台电脑的防火墙允许 DSH 使用局域网。访客 Wi-Fi 通常会隔离设备。'),
+      members.length>0&&h('div',{role:'group','aria-label':'局域网设备',style:{display:'grid',gap:10,borderTop:'1px solid #8883',paddingTop:12}},
+        members.map(m=>h('div',{key:m.id,style:line},h('div',{style:{minWidth:0}},h('div',null,h('span',{style:{color:m.online?'#119270':'#8889'}},'● '),m.name),
+          h('small',{className:'dl-code',style:{maxWidth:'none'}},m.code)),confirm(m.id,'移除','确认移除',()=>act('lan-remove',{to:m.id})))),
+        h('div',{style:line},h('span',{style:soft},'移除会同步到所有设备'),confirm('leave','退出这个网络','确认退出',()=>act('lan-leave')))),
+      lan.notice&&h('div',{className:'dl-msg',role:'status'},lan.notice))
+  }
   function Settings(){
     const [info,set]=state({}),[address,edit]=state(''),[busy,working]=state(false),[notice,note]=state(''),[time,stamp]=state('')
     const initialized=ref(false),serial=ref(0)
     async function check(save=false){
       const n=++serial.current
       try{
-        const s=await api(save?'configure':'settings',null,address)
+        const s=await api(save?'configure':'settings',{address})
         if(n!==serial.current)return
         set(s)
         if(!initialized.current||save&&!s.issue){edit(s.address||'');initialized.current=true}
@@ -233,12 +277,22 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
     effect(()=>{
       if(busy)return
       check()
-      const t=setInterval(()=>check(),5000)
+      const t=setInterval(()=>check(),2500)
       return ()=>clearInterval(t)
     },[busy])
     async function save(){
       note('');working(true)
       await check(true)
+      working(false)
+    }
+    async function act(op,fields){
+      note('');working(true)
+      serial.current++
+      try{
+        const s=await api(op,fields)
+        if(s.lan)set(old=>({...old,...s}))
+        note(s.issue||s.error||'')
+      }catch{note('操作失败，请重试')}
       working(false)
     }
     async function copy(value){
@@ -248,27 +302,27 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
     if(info.remote)return h('p',null,'请在本机 DSH 设置中管理连接。')
     const status=info.self?'已连接 · '+info.self:info.error||(info.pub||info.managed?'连接中…':'尚未配置')
     const button=(label,fn,primary=false)=>h('button',{className:'dl-button'+(primary?' dl-primary':''),disabled:busy,onClick:fn},label)
-    const card={display:'grid',gap:12,border:'1px solid #8884',borderRadius:13,padding:18,minWidth:0}
-    const field={boxSizing:'border-box',width:'100%',background:'transparent',color:'inherit',font:'inherit',padding:'9px 12px',borderRadius:8,border:'1px solid #8886'}
-    const line={display:'flex',alignItems:'center',gap:12,justifyContent:'space-between',flexWrap:'wrap'}
     return h('div',{className:'dl',style:{display:'grid',padding:'16px 4px 42px',gap:18,fontSize:14,lineHeight:1.6}},
       h('style',null,css),
-      h('div',{style:line},h('strong',{style:{fontSize:20}},'DSLINK'),h('span',{role:'status',style:{color:info.self?'#119270':'inherit'}},'● '+status)),
+      h('strong',{style:{fontSize:20}},'DSLINK'),
+      notice&&h('div',{role:'status',className:notice==='已复制'?undefined:'dl-msg'},notice),
+      info.lan&&h(Lan,{lan:info.lan,act,busy}),
       h('div',{style:card},
-        h('strong',null,'服务端地址'),
+        h('div',{style:line},h('strong',null,'公网服务端'),h('span',{role:'status',style:{color:info.self?'#119270':'inherit'}},'● '+status)),
+        h('div',{style:soft},'设备不在同一网络时，经自己的服务器互连。服务器只转发密文，看不到内容，也不保存会话。'),
         info.managed?h('div',null,'当前实例使用外部 SSH 配置。保留已有密钥和连接。'):
         h(R.Fragment,null,
           h('input',{'aria-label':'服务端地址',style:field,placeholder:'粘贴服务端安装后显示的连接地址',value:address,disabled:busy,onChange:e=>edit(e.target.value)}),
-          h('div',{style:{opacity:.72}},info.pinned?'已固定服务器指纹，指纹不符会拒绝连接。':'连接地址由服务端命令 dslink address 显示，形如 主机:端口#指纹。只填 主机:端口 时，首次连接会信任并记录指纹。'),
-          h('div',{style:line},button(busy?'正在保存…':info.pub?'保存并重新连接':'生成密钥并连接',save,true),
+          h('div',{style:soft},info.pinned?'已固定服务器指纹，指纹不符会拒绝连接。':'连接地址由服务端命令 dslink address 显示，形如 主机:端口#指纹。只填 主机:端口 时，首次连接会信任并记录指纹。'),
+          h('div',{style:line},button(busy?'正在处理…':info.pub?'保存并重新连接':'生成密钥并连接',save,true),
             h('span',null,info.pub?'沿用本机密钥，重新连接会关闭共享':'私钥仅保存在本机'))),
-        h('div',{style:{opacity:.72}},'每 5 秒检测一次 · '+(time||'检测中'))),
-      info.pub&&h('div',{style:card},h('div',{style:line},h('strong',null,'设备公钥'),button('复制公钥',()=>copy(info.pub))),
-        h('textarea',{readOnly:true,value:info.pub,rows:3,'aria-label':'设备公钥',style:{...field,fontFamily:'monospace',resize:'vertical',wordBreak:'break-all'}}),
-        info.self?h('div',null,'可访问的主机 · '+(info.hosts.join('、')||'暂无在线主机')):
-        h(R.Fragment,null,h('div',null,'请在服务端以管理员身份执行登记命令。登记成功后，本机会自动重连。'),
-          button('复制服务端登记命令',()=>copy("dslink register '"+info.pub+"'")))),
-      notice&&h('div',{role:'status'},notice))
+        info.pub&&h(R.Fragment,null,h('div',{style:line},h('strong',null,'设备公钥'),button('复制公钥',()=>copy(info.pub))),
+          h('textarea',{readOnly:true,value:info.pub,rows:3,'aria-label':'设备公钥',style:{...field,fontFamily:'monospace',resize:'vertical',wordBreak:'break-all'}}),
+          !info.self&&h(R.Fragment,null,h('div',null,'请在服务端以管理员身份执行登记命令。登记成功后，本机会自动重连。'),
+            button('复制服务端登记命令',()=>copy("dslink register '"+info.pub+"'"))))),
+      info.lan?.code&&h('div',{style:card},h('div',{style:line},h('strong',null,'本机验证码'),h('span',{className:'dl-code'},info.lan.code)),
+        h('div',{style:soft},'设备之间端到端加密。想确认没有被冒充时，核对其他电脑上为本机显示的验证码，应与这里完全一致。')),
+      h('div',{style:soft},'自动刷新 · '+(time||'检测中')))
   }
   function Entry({wide}){
     const [data,set]=state({}),[catalogs,catalog]=state({}),[dialog,show]=state(''),[err,fail]=state('')
@@ -277,8 +331,8 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
     const seq=ref(0),current=ref(null)
     current.current=target
     function close(){select(null)}
-    const hosts=data.hosts||[]
-    const ids=hosts.join(',')
+    const hosts=data.hosts||[],byId=Object.fromEntries(hosts.map(d=>[d.id,d]))
+    const ids=hosts.map(d=>d.id).join(',')
     const reload=()=>refresh(v=>v+1)
     effect(()=>{
       const find=()=>place(document.querySelector('[data-slot="sidebar.workspaces"]')?.parentElement)
@@ -295,7 +349,8 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
           const s=await api()
           if(!ok)return
           set(s)
-          if(current.current&&!s.hosts?.includes(current.current.host))close()
+          // The connection is kept for a while when a device drops out, so the open window is too.
+          if(current.current&&!s.hosts?.some(d=>d.id===current.current.host)&&!s.opened?.includes(current.current.host))close()
         }catch{if(ok){set({error:'未连接本机插件'});close()}}
         if(ok)t=setTimeout(update,5000)
       }
@@ -305,10 +360,10 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
     effect(()=>{
       let ok=true,t
       async function load(){
-        await Promise.all(hosts.map(async host=>{
-          let rows
-          try{rows=(await api('catalog',host)).workspaces}catch{}
-          if(ok)catalog(old=>({...old,[host]:rows||null}))
+        await Promise.all(hosts.map(async ({id})=>{
+          let got={}
+          try{got=await api('catalog',{to:id})}catch{}
+          if(ok)catalog(old=>({...old,[id]:got.workspaces||{problem:got.problem||'读取失败，请稍后重试'}}))
         }))
         if(ok)t=setTimeout(load,document.hidden?45000:15000)
       }
@@ -316,7 +371,7 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
       return ()=>{ok=false;clearTimeout(t)}
     },[ids,rev])
     function go(host,w,session,dir){
-      const next={seq:++seq.current,host,workspace:w?.id,session,title:w?.title,pathLabel:w?.path,path:dir}
+      const next={seq:++seq.current,host,name:byId[host]?.name||'',via:byId[host]?.via,workspace:w?.id,session,title:w?.title,pathLabel:w?.path,path:dir}
       select(next)
       show('');fail('')
     }
@@ -326,26 +381,29 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
     }
     async function act(op,to){
       try{
-        const s=await api(op,to)
-        if(s.error)fail(s.error)
-        else{set(s);show('');fail('');if(to===current.current?.host)close()}
+        const s=await api(op,{to})
+        if(!s.hosts)fail(s.error||'操作失败，请重试')
+        else{set(s);show('');fail(s.issue||'');if(to===current.current?.host)close()}
       }catch{fail('操作失败，请重试')}
+    }
+    async function trust(name,code){
+      try{const s=await api('trust',{to:name,code});if(s.hosts){set(s);reload()}}catch{fail('操作失败，请重试')}
     }
     async function permit(ids){
       set(old=>({...old,allow:ids}))
       try{
-        const s=await api('allow',null,undefined,ids)
-        if(s.error)fail(s.error)
-        else{set(s);fail('')}
+        const s=await api('allow',{allow:ids})
+        if(!s.hosts)fail(s.error||'保存失败，请重试')
+        else{set(s);fail(s.issue||'')}
       }catch{fail('保存失败，请重试')}
     }
     if(data.remote)return h('span',{style:{fontSize:12}},wide?'远程执行':'↗')
-    const allowed=data.allow||[],clients=data.clients||[]
+    const allowed=data.allow||[],clients=data.clients||[],codes=data.codes||{},changed=Object.entries(data.changed||{}),mates=data.lan?.members||[]
     const candidates=[...new Set([...allowed,...clients])].filter(id=>id!==data.self)
     const change=k=>collapse(old=>({...old,[k]:!old[k]}))
-    const projects=hosts.flatMap(host=>{
-      const rows=catalogs[host]
-      if(!rows?.length)return [h('div',{className:'dl-path',key:host},host+' · '+(rows===null?'读取失败，请检查插件版本':rows?'尚未添加目录':'正在读取…'))]
+    const projects=hosts.flatMap(({id:host,name,via})=>{
+      const rows=catalogs[host],where=name+(via==='lan'?'（局域网）':'')
+      if(!rows?.length)return [h('div',{className:'dl-path',key:host},name+' · '+(rows?.problem||(rows?'尚未添加目录':'正在读取…')))]
       return rows.map(w=>{
         const key=host+'/'+w.id
         const chosen=target?.host===host&&target.workspace===w.id
@@ -353,8 +411,8 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
         const visible=more[key]?list:list.filter((s,i)=>i<5||(chosen&&s.id===target.session))
         return h('div',{key,'data-remote-host':host},
           h('div',{className:'dl-row','data-current':chosen?'':undefined},
-            h('button',{title:host+' · '+w.path,onClick:()=>list.length?change(key):go(host,w),'aria-expanded':!fold[key]},
-              icon(fold[key]?'folder':'opened'),text(w.title==='default-workspace'?'默认工作区':w.title),h('small',null,host)),
+            h('button',{title:where+' · '+w.path,onClick:()=>list.length?change(key):go(host,w),'aria-expanded':!fold[key]},
+              icon(fold[key]?'folder':'opened'),text(w.title==='default-workspace'?'默认工作区':w.title),h('small',null,name)),
             action('新建远程会话 · '+w.title,'plus',()=>go(host,w))),
           !fold[key]&&visible.map(s=>h('div',{key:s.id,className:'dl-row dl-session'+(chosen&&target.session===s.id?' dl-on':'')},
             h('button',{onClick:()=>go(host,w,s.id),title:s.title,'aria-current':chosen&&target.session===s.id?'page':undefined},
@@ -365,33 +423,38 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
     const header=h('div',{className:'dl-title'},
       h('button',{'aria-expanded':!fold.all,onClick:()=>change('all')},'远程工作区',icon(fold.all?'right':'down',13)),
       action('刷新远程项目','sync',reload),action('连接与共享','settings',()=>show('manage')),
-      action('添加远程目录','add',()=>{choose(hosts[0]||'');edit('');show('add')}))
-    const empty=h('div',{className:'dl-path'},data.error||(data.self?'暂无可访问的在线主机':'等待 SSH 连接…'))
+      action('添加远程目录','add',()=>{choose(hosts[0]?.id||'');edit('');show('add')}))
+    const empty=h('div',{className:'dl-path'},mates.length||data.lan?.running?'暂无其他设备在线':data.error||data.problem||(data.self?'暂无可访问的在线设备':'等待 SSH 连接…'))
     const list=wide&&mount&&createPortal(h('section',{className:'dl dl-list','aria-label':'远程工作区'},header,!fold.all&&(projects.length?projects:empty)),mount)
     const btn=(label,onClick,primary)=>h('button',{className:'dl-button'+(primary?' dl-primary':''),onClick},label)
     const modal=dialog&&createPortal(h('div',{className:'dl dl-dialog',onClick:()=>show('')},
       h('div',{className:'dl-box',role:'dialog','aria-modal':true,onClick:e=>e.stopPropagation()},
         h('div',{className:'dl-bar'},h('strong',{className:'dl-text'},dialog==='add'?'添加远程目录':'连接与共享'),action('关闭','close',()=>show(''))),
         dialog==='add'?(hosts.length?h(R.Fragment,null,
-          h('select',{'aria-label':'远程主机',value:destination,onChange:e=>choose(e.target.value)},...hosts.map(id=>h('option',{value:id,key:id},id))),
+          h('select',{'aria-label':'远程主机',value:destination,onChange:e=>choose(e.target.value)},...hosts.map(d=>h('option',{value:d.id,key:d.id},d.name))),
           h('input',{autoFocus:true,'aria-label':'远程目录',placeholder:'远程已有目录的绝对路径',value:path,onChange:e=>edit(e.target.value)}),
           h('p',null,'该目录须已在目标主机上存在。添加后会打开远端会话。'),
-          btn('添加并打开',()=>{if(path.trim()&&hosts.includes(destination))go(destination,null,null,path.trim())},true)):empty):
+          btn('添加并打开',()=>{if(path.trim()&&byId[destination])go(destination,null,null,path.trim())},true)):empty):
         h(R.Fragment,null,
-          h('p',null,data.self?'本机 · '+data.self+'　在线 '+data.online.length+' 台':data.error||'正在连接'),
-          ...(data.opened||[]).map(host=>h('div',{key:host,className:'dl-bar'},text(host),btn('断开',()=>act('close',host)))),
+          mates.length>0&&h('p',null,'局域网 · 与 '+mates.length+' 台设备互相共享（'+mates.map(m=>m.name).join('、')+'），可在 设置 → DSLINK 中移除'),
+          h('p',null,data.self?'公网 · 本机名为 '+data.self+'，在线 '+data.online.length+' 台':'公网 · '+(data.error||data.problem||'正在连接')),
+          changed.map(([name,code])=>h('div',{key:'changed-'+name,style:{display:'grid',gap:8}},
+            h('p',{className:'dl-msg'},name+' 的身份与上次不同，已拒绝连接。若它重装过系统或插件，请核对它「设置 → DSLINK」中的本机验证码是否为：'),
+            h('p',{className:'dl-code'},code),btn('验证码一致，重新信任',()=>trust(name,code)))),
+          ...(data.opened||[]).map(host=>h('div',{key:host,className:'dl-bar'},text('已打开 · '+(byId[host]?.name||host)),btn('断开',()=>act('close',host)))),
           candidates.length?h('div',{role:'group','aria-label':'允许访问本机的设备',style:{display:'grid',gap:8}},
-            h('p',null,'允许访问本机的设备。开启共享后，勾选的设备可完全控制本机 DSH。'),
+            h('p',null,'允许经公网访问本机的设备。开启共享后，勾选的设备可完全控制本机 DSH。'),
             candidates.map(id=>h('label',{key:id,style:{display:'flex',gap:8,alignItems:'center'}},
               h('input',{type:'checkbox',checked:allowed.includes(id),onChange:e=>permit(e.target.checked?[...allowed,id]:allowed.filter(x=>x!==id))}),
-              text(id),!clients.includes(id)&&h('small',null,'离线')))):
-            h('p',null,'没有其他设备在线。让另一台设备连接同一服务端后，可在这里授权它访问本机。'),
+              h('span',{style:{minWidth:0}},h('span',null,id+(clients.includes(id)?'':'（离线）')),codes[id]&&h('small',{className:'dl-code',style:{display:'block',maxWidth:'none'},title:'应与该设备「设置 → DSLINK」中的本机验证码一致'},codes[id]))))):
+            data.self?h('p',null,'没有其他设备在线。让另一台设备连接同一服务端后，可在这里授权它访问本机。'):null,
+          data.active?.length&&!data.sharing?h('p',null,'正在访问本机 · '+data.active.join('、')):null,
           data.sharing?h(R.Fragment,null,h('p',null,'正在访问 · '+(data.active?.join('、')||'无')),btn('停止共享',()=>act('stop'))):
           dialog==='confirm'?h(R.Fragment,null,h('p',{className:'dl-msg'},'这些设备将获得当前 DSH 实例的完整权限，包括所有项目、文件、命令和浏览器工具。'),btn('确认共享整个实例',()=>act('start'),true)):
             data.allow?.length?btn('开启本机共享…',()=>show('confirm')):null),
         err&&h('p',{className:'dl-msg'},err))),document.body)
     return h(R.Fragment,null,h('style',null,css),list,modal,
-      target&&h(Panel,{key:target.host,target,close,success}),
+      target&&h(Panel,{key:target.host,target,lost:!byId[target.host],close,success}),
       (!wide||!mount||data.sharing)&&h('div',{className:'dl'},h('button',{onClick:()=>show('manage'),title:'连接与共享',className:'dl-row'},icon('cloud'),wide&&(data.sharing?'正在共享本机':'远程工作区'))))
   }
   return {inject:['slots'],apply(ctx){

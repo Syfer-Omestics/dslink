@@ -3,11 +3,11 @@ import assert from 'node:assert/strict'
 import {spawn} from 'node:child_process'
 import {once} from 'node:events'
 import net from 'node:net'
-import {mkdtempSync,readFileSync,rmSync} from 'node:fs'
+import {mkdtempSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {setTimeout as sleep} from 'node:timers/promises'
-import {wire} from '../plugin/wire.js'
+import {wire} from '../server/wire.js'
 import {gateway} from '../plugin/gateway.js'
 import http from 'node:http'
 
@@ -42,22 +42,19 @@ test('relay checks allowlist, direction, stream ownership and immediate revocati
  a.send({op:'publish',allow:['b']})
  b.send({op:'open',to:'a',id});await b.wait('close')
  a.send({op:'open',to:'b',id});assert.equal((await b.wait('incoming')).from,'a')
- c.send({op:'data',id,body:'bad'})
+ c.send({op:'data',id,body:'FgMBbad='})
  await sleep(20)
- a.send({op:'data',id,body:'good'})
- assert.equal((await b.wait('data')).body,'good')
+ a.send({op:'data',id,body:'FgMBgood'})
+ assert.equal((await b.wait('data')).body,'FgMBgood')
  b.send({op:'publish',allow:[]})
  await a.wait('close');await b.wait('close')
- b.send({op:'publish',allow:['*']})
+ b.send({op:'publish',allow:['*'],key:'f'.repeat(40)})
  const id2='b'.repeat(32)
- await c.wait('list',m=>m.hosts.includes('b')&&m.clients.join()==='a')
+ await c.wait('list',m=>m.hosts.includes('b')&&m.clients.join()==='a'&&m.keys.b==='f'.repeat(40))
  c.send({op:'open',to:'b',id:id2});assert.equal((await b.wait('incoming')).from,'c')
  const again=user('a','owner')
  await again.wait('busy')
  a.send({op:'ping'});a.send({op:'open',to:'b',id:'c'.repeat(32)});assert.equal((await b.wait('incoming')).from,'a')
-})
-test('client and server ship the same wire format',()=>{
- assert.equal(readFileSync('plugin/wire.js','utf8'),readFileSync('server/wire.js','utf8'))
 })
 test('one-use link, origin, host checks and no forwarding before login',async t=>{
  const gw=await gateway(()=>assert.fail('unauthorized dial'))

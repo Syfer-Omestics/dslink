@@ -1,127 +1,204 @@
-import {spawn} from 'node:child_process'
-import {Duplex} from 'node:stream'
 import {connect} from 'node:net'
-import {wire,transmit,validId,validAllow,permits} from './wire.js'
+import {permits,validAllow} from '../server/wire.js'
+import {validKey} from '../server/relay.js'
 import {readCatalog} from './catalog.js'
 import {gateway} from './gateway.js'
+import {safetyCode} from './identity.js'
+import {acceptTunnel,dialTunnel,fail} from './tunnel.js'
+/* Every other device, however it is reached. A route is one way to a device: through a local server
+   or through the server on the internet. Routes with the same device id become one entry, requests
+   take the best route that works, and each route carries its own end-to-end tunnel. */
+export function createLink({me,localPort,onLeave=()=>{},savePins=()=>{},graceMs=30000}){
+  const tunnels=new Map(),problems=new Map(),conflicts=new Map(),views=new Map(),absent=new Map()
+  const accepted=new Set(),inbound=new Map()
+  let cloud,lan,allow=[],pins={},sharing=false
 
-export function relay(config,localPort,onLeave=()=>{}) {
-  const {alias}=config
-  let allow=config.allow||[]
-  if(!validId(alias)||!validAllow(allow)) throw Error('请检查 SSH 别名及设备白名单')
-  const streams=new Map(), inbound=new Map(), views=new Map()
-  let state={hosts:[],online:[]}, sharing=config.share===true, child, stopped=false, retry, beat, failures=0, send, error=''
-  function publish(){if(state.self)send({op:'publish',allow:sharing?allow:[]})}
-  function forget(target) {
-    const view=views.get(target)
-    views.delete(target)
+  // ---- routes out
+  function cloudRoutes(){
+    const s=cloud?.state()
+    return (s?.hosts||[]).map(name=>{
+      const pin=pins[name],hint=s.keys?.[name],id=pin||(validKey(hint)?hint:undefined)
+      return {key:'cloud|'+name,kind:'cloud',id,name,rank:2,open:()=>cloud.open(name),
+        // The device must be the one the route is listed under, or a server could slip another one
+        // into the place of a device already trusted. The first connection pins it, as SSH does.
+        // A server that lies from the very start is caught by comparing the codes on both screens.
+        verify(actual){
+          if(id&&id!==actual){
+            conflicts.set(name,actual)
+            throw fail('设备身份已变化，已拒绝连接。若对方重装过系统或插件，请核对验证码后重新信任','identity')
+          }
+          if(!pin)pinDevice(name,actual)
+        }}
+    })
+  }
+  function pinDevice(name,id){pins={...pins,[name]:id};savePins(pins)}
+  function devices(){
+    const all=new Map()
+    for(const route of [...(lan?.routes()||[]),...cloudRoutes()]){
+      const id=route.id||route.name,d=all.get(id)
+      if(d)d.routes.push(route)
+      else all.set(id,{id,name:lan?.trusts(id)&&lan.name(id)||route.name,routes:[route]})
+    }
+    const list=[...all.values()].sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:a.id<b.id?-1:1),count=new Map()
+    for(const d of list){
+      d.routes.sort((a,b)=>a.rank-b.rank||(a.key<b.key?-1:1))
+      count.set(d.name,(count.get(d.name)||0)+1)
+    }
+    // Same name, different key: the start of the code tells them apart, the same way on every device.
+    for(const d of list)if(count.get(d.name)>1&&validKey(d.id))d.label=d.name+' · '+safetyCode(d.id).slice(0,4)
+    return list
+  }
+  // A server chooses the names, so a name never stands in for an id.
+  function find(to){
+    const list=devices()
+    return list.find(d=>d.id===to)||(validKey(to)?undefined:list.find(d=>d.routes.some(r=>r.kind==='cloud'&&r.name===to)))
+  }
+  function tunnel(route){
+    let t=tunnels.get(route.key)
+    if(!t){
+      t=dialTunnel(route.open(),me,route.verify)
+      tunnels.set(route.key,t)
+      const gone=()=>{if(tunnels.get(route.key)===t)tunnels.delete(route.key)}
+      t.then(session=>{problems.delete(route.key);if(route.kind==='cloud')conflicts.delete(route.name);session.on('close',gone)},
+        e=>{problems.set(route.key,e.message);gone()})
+    }
+    return t
+  }
+  // One byte stream to the other device's DSH. The id lets that DSH recognise the request.
+  async function dial(to,id){
+    const routes=find(to)?.routes||[]
+    let error=fail('设备离线或尚未授权','offline')
+    for(const route of routes)try{
+      const session=await tunnel(route)
+      const stream=session.request({':method':'POST',':path':'/'+id},{endStream:false})
+      stream.on('error',()=>{})
+      stream.setNoDelay=stream.setKeepAlive=()=>stream
+      return stream
+    }catch(e){error=e}
+    throw error
+  }
+  // http.request takes its connection through a callback when it is not ready yet.
+  const connector=to=>id=>(_,done)=>{dial(to,id).then(s=>done(null,s),done)}
+
+  // ---- requests in
+  const welcome={
+    lan:(from,id)=>from===id&&!!lan?.trusts(id),
+    // '*' is for workspace hosts, which serve every device registered on their server.
+    cloud(from,id){
+      if(!sharing||!permits(allow,from))return false
+      if(!allow.includes(from))return true
+      if(!pins[from])pinDevice(from,id)
+      if(pins[from]===id)return true
+      conflicts.set(from,id)
+      return false
+    }
+  }
+  const incoming=kind=>(from,channel)=>acceptTunnel(channel,me,id=>welcome[kind](from,id),(session,id)=>{
+    const visitor={kind,from,id,session}
+    accepted.add(visitor)
+    session.on('close',()=>{accepted.delete(visitor);release(visitor)})
+    session.on('stream',(stream,headers)=>{
+      const key=String(headers[':path']).slice(1)
+      stream.on('error',()=>{})
+      if(!/^[0-9a-f]{32}$/.test(key)||inbound.has(key))return stream.destroy()
+      inbound.set(key,visitor)
+      stream.respond({':status':200})
+      const local=connect({host:'127.0.0.1',port:localPort()})
+      // After a normal end the rest of the reply is still on its way out.
+      local.on('error',()=>{}).on('close',()=>{if(!local.readableEnded)stream.destroy()})
+      stream.on('close',()=>{local.destroy();if(inbound.delete(key))settle(id)})
+      stream.pipe(local).pipe(stream)
+    })
+  })
+  const settle=id=>{if(![...inbound.values()].some(v=>v.id===id))onLeave(id)}
+  function release(visitor){
+    let had=false
+    for(const [key,v] of inbound)if(v===visitor)had=inbound.delete(key)
+    if(had)settle(visitor.id)
+  }
+  // Access ends here at once, whatever the relay does with its side.
+  function enforce(){
+    for(const v of [...accepted])if(!welcome[v.kind](v.from,v.id)){
+      accepted.delete(v)
+      release(v)
+      v.session.destroy()
+    }
+    const known=devices()
+    // An open window outlives a short gap, such as moving from one server to another.
+    for(const to of [...views.keys()])
+      if(known.some(d=>d.id===to)){clearTimeout(absent.get(to));absent.delete(to)}
+      else if(!absent.has(to))absent.set(to,setTimeout(forget,graceMs,to).unref())
+    const live=new Set(known.flatMap(d=>d.routes.map(r=>r.key)))
+    for(const [key,t] of tunnels)if(!live.has(key)){tunnels.delete(key);t.then(s=>s.destroy(),()=>{})}
+    for(const key of problems.keys())if(!live.has(key))problems.delete(key)
+  }
+  function forget(to){
+    const view=views.get(to)
+    views.delete(to)
+    clearTimeout(absent.get(to));absent.delete(to)
     view?.then(v=>v.close(),()=>{})
   }
-  function track(id,s,owner) {
-    streams.set(id,s)
-    if(owner) inbound.set(id,owner)
-    s.on('error',()=>s.destroy()).on('close',()=>{
-      if (streams.get(id)===s) {streams.delete(id);send({op:'close',id})}
-      if(inbound.delete(id) && ![...inbound.values()].includes(owner)) onLeave(owner)
-    })
-    return s
-  }
-  function dial(to,id) {
-    const out=send
-    const s=new Duplex({
-      read(){}, write(chunk,_,done){transmit(out,id,chunk);done()},
-      final(done){done()}
-    })
-    s.setTimeout=s.setNoDelay=s.setKeepAlive=()=>s
-    track(id,s)
-    out({op:'open',to,id})
-    return s
-  }
-  function receive(m){
-    const {id,op}=m
-    if(op==='list'){
-      const first=!state.self
-      state=m; error=''; failures=0
-      if(m.beat&&!beat)beat=setInterval(()=>send({op:'ping'}),15000).unref()
-      for(const to of views.keys()) if(!state.hosts.includes(to)) forget(to)
-      if(first){publish();if(m.beat)send({op:'ping'})}
-      return
-    }
-    if(op==='busy'){error='这台设备已有一个连接在线，旧连接失效后会自动恢复';return}
-    if(op==='incoming'){
-      if(!sharing||!permits(allow,m.from)||streams.has(id))return send({op:'close',id})
-      const out=send
-      const s=track(id,connect({host:'127.0.0.1',port:localPort()}),m.from)
-      s.on('data',c=>transmit(out,id,c))
-      return
-    }
-    const s=streams.get(id)
-    if(!s)return
-    if(op==='close'){
-      streams.delete(id)
-      if(inbound.has(id))s.destroy()
-      else {s.push(null);s.resume()}
-    } else if(op==='data'){
-      const buf=Buffer.from(m.body,'base64')
-      if(Math.max(s.writableLength,s.readableLength)>8388608)return s.destroy()
-      if(inbound.has(id))s.write(buf)
-      else s.push(buf)
-    }
-  }
-  function connectHub(){
-    if(stopped)return
-    const args=['-T','-C','-o','BatchMode=yes','-o','ClearAllForwardings=yes','-o','ConnectTimeout=10','-o','ServerAliveInterval=5','-o','ServerAliveCountMax=2']
-    if(config.args)args.push(...config.args)
-    else{
-      args.push('-o','StrictHostKeyChecking=yes')
-      if(config.sshConfig)args.push('-F',config.sshConfig)
-      args.push('--',alias)
-    }
-    child=spawn('ssh',args,{windowsHide:true})
-    const current=child
-    child.stderr.on('data',b=>{
-      const s=b.toString()
-      if(/permission denied/i.test(s))error='等待服务端登记公钥'
-      else if(/host key verification|identification has changed/i.test(s))error='主机指纹验证失败，请核对服务端身份'
-      else if(!/Permanently added/.test(s))error='SSH 连接失败，请检查地址和网络'
-    })
-    function offline(){
-      if(child!==current)return
-      child=null;current.kill()
-      clearInterval(beat);beat=null
-      if(state.self)error='与服务端的连接已断开，正在重连'
-      state={hosts:[],online:[]}
-      for(const to of views.keys())forget(to)
-      for(const s of streams.values())s.destroy()
-      streams.clear()
-      // Slow down after five minutes, so a forgotten device does not look like a brute-force attempt.
-      if(!stopped)retry=setTimeout(connectHub,++failures<60?5000:30000).unref()
-    }
-    child.on('error',()=>{error='无法启动 SSH，请检查 OpenSSH 客户端';offline()}).on('exit',offline)
-    send=wire(child.stdout,child.stdin,receive,offline)
-  }
-  connectHub()
+  const codes=names=>Object.fromEntries(names.map(n=>[n,pins[n]||cloud?.state()?.keys?.[n]]).filter(([,id])=>validKey(id)).map(([n,id])=>[n,safetyCode(id)]))
   return {
-    status:()=>({...state,error,sharing,allow,active:[...new Set(inbound.values())],opened:[...views.keys()]}),
-    source:id=>sharing && inbound.get(id),
+    incoming,changed:enforce,
+    useLan(next){lan=next},
+    useCloud(start,settings){
+      cloud?.close()
+      allow=settings.allow||[];pins=settings.pins||{};sharing=settings.share===true
+      conflicts.clear()
+      cloud=undefined
+      enforce()
+      cloud=start({key:me.id,allow:()=>sharing?allow:[],changed:enforce,incoming:incoming('cloud')})
+    },
+    status(){
+      const s=cloud?.state(),clients=s?.clients||[]
+      return {
+        self:s?.self,online:s?.online||[],clients,codes:codes([...new Set([...clients,...allow])]),
+        hosts:devices().map(d=>({id:d.id,name:d.label||d.name,via:d.routes[0].kind,code:validKey(d.id)?safetyCode(d.id):undefined,
+          problem:problems.get(d.routes[0].key),
+          changed:d.routes.map(r=>r.kind==='cloud'&&conflicts.get(r.name)).filter(Boolean).map(safetyCode)[0]})),
+        changed:Object.fromEntries([...conflicts].map(([name,id])=>[name,safetyCode(id)])),
+        error:cloud?.error()||'',sharing,allow,
+        active:[...new Set([...inbound.values()].map(v=>v.kind==='lan'?lan?.name(v.id)||v.from:v.from))],
+        opened:[...views.keys()]
+      }
+    },
+    source:key=>inbound.get(key)?.id,
     updateAllow(ids){
-      if(validAllow(ids)&&JSON.stringify(ids)!==JSON.stringify(allow)){allow=ids;publish()}
+      if(!validAllow(ids)||JSON.stringify(ids)===JSON.stringify(allow))return
+      // Ticking a device pins the identity whose code was on screen.
+      for(const name of ids){
+        const hint=cloud?.state()?.keys?.[name]
+        if(!allow.includes(name)&&!pins[name]&&validKey(hint))pinDevice(name,hint)
+      }
+      allow=ids
+      cloud?.publish()
+      enforce()
     },
-    share(enabled){
-      sharing=enabled
-      if(!enabled)for(const id of inbound.keys())streams.get(id)?.destroy()
-      publish()
+    // code is the one the person saw, so a second change in the meantime is not accepted.
+    trust(name,code){
+      const id=conflicts.get(name)
+      if(!id||safetyCode(id)!==code)return
+      conflicts.delete(name)
+      problems.delete('cloud|'+name)
+      pinDevice(name,id)
+      enforce()
     },
-    async catalog(to) {
-      if(!state.hosts.includes(to))throw Error('offline')
-      return readCatalog(id=>dial(to,id))
-    },
+    share(enabled){sharing=enabled;cloud?.publish();enforce()},
+    async catalog(to){return readCatalog(connector(to))},
     async open(to,parent){
-      if(!state.hosts.includes(to))throw Error('设备离线或尚未授权')
-      if(!views.has(to))views.set(to,gateway(id=>dial(to,id),parent))
-      return (await views.get(to)).link()
+      if(!validKey(to))await dial(to,'').then(s=>s.destroy()) // learn which device it is first
+      const id=find(to)?.id
+      if(!id)throw fail('设备离线或尚未授权','offline')
+      if(!views.has(id))views.set(id,gateway(connector(id),parent))
+      return (await views.get(id)).link()
     },
     forget,
-    close(){stopped=true;clearTimeout(retry);child?.kill()}
+    close(){
+      cloud?.close();lan?.close()
+      for(const to of [...views.keys()])forget(to)
+      for(const v of accepted)v.session.destroy()
+      for(const t of tunnels.values())t.then(s=>s.destroy(),()=>{})
+    }
   }
 }

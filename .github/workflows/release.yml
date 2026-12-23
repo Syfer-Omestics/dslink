@@ -16,7 +16,7 @@ jobs:
         run: |
           test "v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
           tar -czf dslink.tar.gz install.sh package.json cordis.patch.yml plugin server LICENSE THIRD_PARTY.md
-          mkdir dslink && cp -r package.json cordis.patch.yml plugin LICENSE THIRD_PARTY.md dslink/
+          mkdir -p dslink/server && cp -r package.json cordis.patch.yml plugin LICENSE THIRD_PARTY.md dslink/ && cp server/wire.js server/relay.js dslink/server/
           zip -qr dslink-client.zip dslink
           sha256sum install.sh dslink.tar.gz dslink-client.zip > SHA256SUMS
       - run: gh release create "$GITHUB_REF_NAME" install.sh dslink.tar.gz dslink-client.zip SHA256SUMS --verify-tag --generate-notes

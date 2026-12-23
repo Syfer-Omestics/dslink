@@ -37,7 +37,7 @@ export async function gateway(dial, parent) {
     for(const h of ['cookie','authorization','proxy-authorization','forwarded','referer','transfer-encoding','connection','upgrade']) delete headers[h]
     if(headers.origin) headers.origin='http://'+headers.host
     if(upgrade) Object.assign(headers,{connection:'Upgrade',upgrade:'websocket'})
-    const upstream=http.request({path:r.url,method:r.method,headers,createConnection:()=>dial(id)})
+    const upstream=http.request({path:r.url,method:r.method,headers,createConnection:dial(id)})
     upstream.on('error',()=>res.destroy())
     res.on('close',()=>upstream.destroy())
     upstream.on('response',remote=>{

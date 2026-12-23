@@ -37,6 +37,10 @@ jobs:
       - run: sudo bash install.sh
       - run: npm install -g --ignore-scripts pnpm@11.28.5 @deepseek-ai/dsh@0.3.0-rc.4
       - run: node test/smoke.mjs "$(sudo dslink address 2>/dev/null | sed 's/^[^:]*:/127.0.0.1:/')"
+      - name: The model key stays private, even where /home has default ACLs
+        run: |
+          echo sk-ci-placeholder | sudo dslink model
+          test "$(sudo stat -c %a /home/dshlab/.dsh/.env /home/dshlab/.dsh-link/key | sort -u)" = 600
       - name: Upgrade keeps devices, uninstall removes the program
         run: |
           before=$(sudo dslink list)

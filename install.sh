@@ -16,6 +16,13 @@ say() { printf '\033[1m==> %s\033[0m\n' "$*"; }
 die() { printf '\n安装未完成：%s\n' "$*" >&2; exit 1; }
 as_ws() { runuser -u dshlab -- env -i -C "$home" HOME="$home" LANG=C.UTF-8 PATH="$base/bin:/usr/local/bin:/usr/bin:/bin" DSH_HOME="$home/.dsh" NARB_NATIVE_CACHE_DIR="$home/.cache/dsh-native" "$@"; }
 
+# Default ACLs on /home override the umask and would expose keys to other accounts.
+add_user() {
+  useradd -m -s /bin/sh -p '*' "$1"
+  if command -v setfacl >/dev/null; then setfacl -R -b -k "/home/$1"; fi
+  chmod go-w "/home/$1"
+}
+
 usage() {
   cat <<'TXT'
 用法：sudo bash install.sh [选项]
@@ -77,11 +84,12 @@ setup_workspace() {
   # Settings that use an external SSH alias were made by hand and stay untouched.
   grep -qs '"address"' "$link/config.json" || [[ ! -e $link/config.json ]] || return 0
   [[ -e $link/key ]] || as_ws ssh-keygen -q -t ed25519 -N '' -C "$name" -f "$link/key"
+  as_ws chmod 600 "$link/key"
   as_ws node -e '
     const fs=require("fs"),[dir,address,hostKey]=process.argv.slice(1),file=dir+"/config.json"
     const old=fs.existsSync(file)?JSON.parse(fs.readFileSync(file)):{alias:"workspace-hub",allow:["*"],share:true}
     const [,host,port]=/^\[?([^\]]+?)\]?:(\d+)$/.exec(address)
-    const save=(f,s)=>{fs.writeFileSync(f+".new",s,{mode:0o600});fs.renameSync(f+".new",f)}
+    const save=(f,s)=>{fs.writeFileSync(f+".new",s,{mode:0o600});fs.chmodSync(f+".new",0o600);fs.renameSync(f+".new",f)}
     save(dir+"/hub-hosts",(port==="22"?host:`[${host}]:${port}`)+" ssh-ed25519 "+hostKey+"\n")
     save(file,JSON.stringify({...old,address,hostKey},null,2)+"\n")
   ' "$link" "$1" "$2"
@@ -164,14 +172,14 @@ main() {
 
   install -d "$base" "$base/hub"
   install_node
-  id dshlab &>/dev/null || [[ $relay_only = 1 ]] || useradd -m -s /bin/sh -p '*' dshlab
+  id dshlab &>/dev/null || [[ $relay_only = 1 ]] || add_user dshlab
   install -m644 "$src/server/dslink.mjs" "$base/hub/dslink.mjs"
   install -m755 "$src/server/dslink" /usr/local/bin/dslink
   cmp -s "$src/server/hub.mjs" "$base/hub/hub.mjs" && cmp -s "$src/server/wire.js" "$base/hub/wire.js" || hub_changed=1
   install -m644 "$src/server/hub.mjs" "$src/server/wire.js" "$base/hub/"
 
   if [[ -z $join ]]; then
-    id dshlink &>/dev/null || useradd -m -s /bin/sh -p '*' dshlink
+    id dshlink &>/dev/null || add_user dshlink
     install -d -m755 /home/dshlink/.ssh
     [[ -e /home/dshlink/.ssh/authorized_keys ]] || install -m644 /dev/null /home/dshlink/.ssh/authorized_keys
     if command -v restorecon >/dev/null; then restorecon -R /home/dshlink/.ssh || true; fi

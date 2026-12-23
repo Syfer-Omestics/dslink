@@ -132,6 +132,8 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
   const asks=new Set(['approval/request','user-questions/request'])
   // These name no session. They are answered by the device whose session is on screen.
   const catalogs=new Set(['models/catalog','permissionPresets/catalog','agentPresets/list'])
+  // What the user does in this app and who is signed in stays on this computer, whichever session it is about.
+  const personal=/^(?:productAnalytics|account)\//
   // Text the user wrote is never looked at when deciding where a request goes.
   const prose=new Set(['content','text','line','title','query','data'])
 
@@ -473,7 +475,7 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
     function open(channel,endpoint,payload,signal,uplink){
       reached.add(endpoint)
       if(Object.hasOwn(listeners,endpoint)){note('merged',endpoint);return merged(endpoint,payload,signal)}
-      const d=locate(payload?.args)
+      const d=personal.test(endpoint)?undefined:locate(payload?.args)
       note(d?.name||'local',endpoint,'stream')
       return (d?.link||here).open(endpoint,payload,signal,uplink)
     }
@@ -528,7 +530,7 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
       }
       if(endpoint==='session/search')return search(channel,endpoint,payload,signal)
       if(endpoint==='workspace/insertBefore')return move(channel,endpoint,payload,signal)
-      const open=catalogs.has(endpoint)&&settings(),d=catalogs.has(endpoint)?open?undefined:current():locate(args)
+      const open=catalogs.has(endpoint)&&settings(),d=personal.test(endpoint)?undefined:catalogs.has(endpoint)?open?undefined:current():locate(args)
       // Settings always describe this computer. The lists are read again once they are closed.
       if(open&&current())recall()
       note(d?.name||'local',endpoint)

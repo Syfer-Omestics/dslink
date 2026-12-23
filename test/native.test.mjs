@@ -98,6 +98,7 @@ test('sessions of both computers appear together, and each request reaches the r
   assert.equal((await s.call('session/prompt',{request:{sessionId:id(1)}})).value.by,'a')
   assert.equal((await s.call('session/prompt',{request:{sessionId:id(2)}})).value.by,'b')
   assert.equal((await s.call('settings/describe',{})).value.by,'a')
+  assert.equal((await s.call('productAnalytics/report',{event:{sessionId:id(2)}})).value.by,'a','usage reports are not handed to another computer')
   assert.equal((await s.call('session/prompt',{request:{sessionId:id(1),content:[{type:'text',text:id(2)}]}})).value.by,'a','an id inside a message says nothing about where it goes')
   for await(const f of s.connection.rpc.open('/api','session/follow',{args:{request:{address:{sessionId:id(2)}}}},new AbortController().signal)){assert.equal(f.by,'b');break}
   b.answers['session/create']=()=>({ok:true,value:{sessionId:id(3)}})

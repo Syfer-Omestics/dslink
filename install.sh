@@ -16,6 +16,13 @@ say() { printf '\033[1m==> %s\033[0m\n' "$*"; }
 die() { printf '\n安装未完成：%s\n' "$*" >&2; exit 1; }
 as_ws() { runuser -u dshlab -- env -i -C "$home" HOME="$home" LANG=C.UTF-8 PATH="$base/bin:/usr/local/bin:/usr/bin:/bin" DSH_HOME="$home/.dsh" NARB_NATIVE_CACHE_DIR="$home/.cache/dsh-native" "$@"; }
 
+# Default ACLs on /home override the umask and would expose keys to other accounts.
+add_user() {
+  useradd -m -s /bin/sh -p '*' "$1"
+  if command -v setfacl >/dev/null; then setfacl -R -b -k "/home/$1"; fi
+  chmod go-w "/home/$1"
+}
+
 usage() {
   cat <<'TXT'
 用法：sudo bash install.sh [选项]
@@ -77,11 +84,12 @@ setup_workspace() {
   # Settings that use an external SSH alias were made by hand and stay untouched.
   grep -qs '"address"' "$link/config.json" || [[ ! -e $link/config.json ]] || return 0
   [[ -e $link/key ]] || as_ws ssh-keygen -q -t ed25519 -N '' -C "$name" -f "$link/key"
+  as_ws chmod 600 "$link/key"
   as_ws node -e '
     const fs=require("fs"),[dir,address,hostKey]=process.argv.slice(1),file=dir+"/config.json"
     const old=fs.existsSync(file)?JSON.parse(fs.readFileSync(file)):{alias:"workspace-hub",allow:["*"],share:true}
     const [,host,port]=/^\[?([^\]]+?)\]?:(\d+)$/.exec(address)
-    const save=(f,s)=>{fs.writeFileSync(f+".new",s,{mode:0o600});fs.renameSync(f+".new",f)}
+    const save=(f,s)=>{fs.writeFileSync(f+".new",s,{mode:0o600});fs.chmodSync(f+".new",0o600);fs.renameSync(f+".new",f)}
     save(dir+"/hub-hosts",(port==="22"?host:`[${host}]:${port}`)+" ssh-ed25519 "+hostKey+"\n")
     save(file,JSON.stringify({...old,address,hostKey},null,2)+"\n")
   ' "$link" "$1" "$2"
@@ -103,14 +111,21 @@ install_plugin() {
   fi
 }
 
+remove_user() {
+  id "$1" &>/dev/null || return 0
+  pkill -KILL -u "$1" || true
+  for _ in $(seq 20); do pgrep -u "$1" >/dev/null || break; sleep 0.2; done
+  userdel -r "$1" 2>/dev/null || echo "未能完全删除用户 $1，请手动检查 /home/$1" >&2
+}
+
 uninstall() {
   systemctl disable --now dsh-workspace dsh-link 2>/dev/null || true
   rm -rf /etc/systemd/system/dsh-{link,workspace}.service /usr/local/bin/dslink "$base"
   systemctl daemon-reload
-  pkill -u dshlink 2>/dev/null || true
-  id dshlink &>/dev/null && userdel -r dshlink 2>/dev/null
+  rm -rf /etc/systemd/system/dsh-workspace.service.d
+  remove_user dshlink
   if [[ $purge = 1 ]]; then
-    id dshlab &>/dev/null && userdel -r dshlab 2>/dev/null
+    remove_user dshlab
     echo 'DSLINK 及全部工作区数据已删除。'
   else
     echo "DSLINK 已卸载。项目和会话保留在 $home，重新安装后可继续使用。"
@@ -164,14 +179,14 @@ main() {
 
   install -d "$base" "$base/hub"
   install_node
-  id dshlab &>/dev/null || [[ $relay_only = 1 ]] || useradd -m -s /bin/sh -p '*' dshlab
+  id dshlab &>/dev/null || [[ $relay_only = 1 ]] || add_user dshlab
   install -m644 "$src/server/dslink.mjs" "$base/hub/dslink.mjs"
   install -m755 "$src/server/dslink" /usr/local/bin/dslink
   cmp -s "$src/server/hub.mjs" "$base/hub/hub.mjs" && cmp -s "$src/server/wire.js" "$base/hub/wire.js" || hub_changed=1
   install -m644 "$src/server/hub.mjs" "$src/server/wire.js" "$base/hub/"
 
   if [[ -z $join ]]; then
-    id dshlink &>/dev/null || useradd -m -s /bin/sh -p '*' dshlink
+    id dshlink &>/dev/null || add_user dshlink
     install -d -m755 /home/dshlink/.ssh
     [[ -e /home/dshlink/.ssh/authorized_keys ]] || install -m644 /dev/null /home/dshlink/.ssh/authorized_keys
     if command -v restorecon >/dev/null; then restorecon -R /home/dshlink/.ssh || true; fi
@@ -201,7 +216,8 @@ main() {
   fi
 
   if [[ $join ]]; then
-    printf '\n还差一步。在中心服务器上运行：\n\n  sudo dslink register --host '\''%s'\''\n\n登记后，已连接的客户端会在几秒内看到 %s。\n为它配置模型：sudo dslink model\n' "$(cat "$link/key.pub")" "$name"
+    name=$(awk '{print $3}' "$link/key.pub")
+    printf '\n工作区已启动。若尚未登记，请在中心服务器上运行：\n\n  sudo dslink register --host '\''%s'\''\n\n登记后，已连接的客户端会在几秒内看到 %s。\n为它配置模型：sudo dslink model\n' "$(cat "$link/key.pub")" "$name"
     return
   fi
   if [[ $relay_only = 0 ]]; then
@@ -216,8 +232,11 @@ main() {
         journalctl -u dsh-workspace --since "@$since" -n 15 -o cat --no-pager >&2 || true
         die '云端工作区启动失败，原因见上方日志'
       fi
-      echo "工作区未能通过 SSH 连上中转。与登录限制有关的 SSH 配置：" >&2
-      "$sshd" -T -C user=dshlink,host=localhost,addr=127.0.0.1 2>/dev/null | grep -Ei '^(allowusers|allowgroups|denyusers|denygroups|pubkeyauthentication|authorizedkeysfile|authenticationmethods|listenaddress|forcecommand)' >&2 || true
+      echo '工作区未能通过 SSH 连上中转。SSH 报错：' >&2
+      as_ws ssh -v -F none -T -o BatchMode=yes -o ConnectTimeout=5 -o IdentitiesOnly=yes -o UserKnownHostsFile="$link/hub-hosts" -i "$link/key" -p "$port" dshlink@127.0.0.1 </dev/null 2>&1 | tail -n 6 >&2 || true
+      journalctl -u ssh -u sshd --since "@$since" -n 8 -o cat --no-pager >&2 || true
+      echo '相关的 SSH 服务配置：' >&2
+      "$sshd" -T -C user=dshlink,host=localhost,addr=127.0.0.1 2>/dev/null | grep -Ei '^(allowusers|allowgroups|denyusers|denygroups|pubkeyauthentication|authorizedkeysfile|authenticationmethods|forcecommand)' >&2 || true
       die '请允许用户 dshlink 使用公钥登录，然后重新运行安装脚本'
     fi
   fi

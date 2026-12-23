@@ -216,8 +216,11 @@ main() {
         journalctl -u dsh-workspace --since "@$since" -n 15 -o cat --no-pager >&2 || true
         die '云端工作区启动失败，原因见上方日志'
       fi
-      echo "工作区未能通过 SSH 连上中转。与登录限制有关的 SSH 配置：" >&2
-      "$sshd" -T -C user=dshlink,host=localhost,addr=127.0.0.1 2>/dev/null | grep -Ei '^(allowusers|allowgroups|denyusers|denygroups|pubkeyauthentication|authorizedkeysfile|authenticationmethods|listenaddress|forcecommand)' >&2 || true
+      echo '工作区未能通过 SSH 连上中转。SSH 报错：' >&2
+      as_ws ssh -v -F none -T -o BatchMode=yes -o ConnectTimeout=5 -o IdentitiesOnly=yes -o UserKnownHostsFile="$link/hub-hosts" -i "$link/key" -p "$port" dshlink@127.0.0.1 </dev/null 2>&1 | tail -n 6 >&2 || true
+      journalctl -u ssh -u sshd --since "@$since" -n 8 -o cat --no-pager >&2 || true
+      echo '相关的 SSH 服务配置：' >&2
+      "$sshd" -T -C user=dshlink,host=localhost,addr=127.0.0.1 2>/dev/null | grep -Ei '^(allowusers|allowgroups|denyusers|denygroups|pubkeyauthentication|authorizedkeysfile|authenticationmethods|forcecommand)' >&2 || true
       die '请允许用户 dshlink 使用公钥登录，然后重新运行安装脚本'
     fi
   fi

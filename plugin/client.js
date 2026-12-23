@@ -1,469 +1,695 @@
+/* DSLINK's native data layer. DSH's own page shows the sessions of other devices as if they were local.
+   Every call and stream of the page passes connection.rpc, so it is wrapped once, here: whatever names a
+   session or workspace of another device goes to that device, everything else stays local, and the few
+   streams that describe all sessions at once are merged.
+   This speaks DSH's internal protocol, so only devices with the same DSH version are handled this way.
+   All others keep the separate window. */
 window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
-  const R=require('react'),h=R.createElement,{createPortal}=require('react-dom')
-  const {useState:state,useEffect:effect,useRef:ref}=R
   const parentOrigin=location.protocol==='dsh-app:'?'dsh-app://app':location.origin
-  const ns='dsh-link/v2'
   async function api(op='status',fields){
     const r=await fetch('api/dsh-link',{method:'POST',headers:{'content-type':'application/json','x-link-action':'1'},body:JSON.stringify({op,...fields,parent:parentOrigin})})
     if(!r.ok)throw Error('HTTP '+r.status)
     return r.json()
   }
-  // This half runs inside the target's own DSH. Only navigation crosses the frame boundary.
-  function remote(ctx,origin){
-    const reply=data=>window.parent.postMessage({ns,...data},origin)
-    const style=document.createElement('style')
-    style.textContent=`
-      [data-slot="root"] > :first-child{grid-template-columns:0px minmax(0,1fr) var(--link-right,0px)!important}
-      [data-slot="root"] > :first-child > :has(>[data-slot="sidebar"]), [data-sidebar-mask]{display:none!important}
-      [data-slot="sidebar.settings"],[data-slot="sidebar.footer.action"]{display:none!important}
-    `
-    document.head.append(style)
-    const layout=document.querySelector('[data-slot="root"] > :first-child')
-    const observe=new MutationObserver(()=>{
-      const right=layout.style.gridTemplateColumns.match(/minmax\(0px, (\d+px)\)$/)?.[1]||'0px'
-      if(layout.style.getPropertyValue('--link-right')!==right)layout.style.setProperty('--link-right',right)
-    })
-    if(layout)observe.observe(layout,{attributes:true,attributeFilter:['style']})
-    let last,selectedWorkspace,selectedSession,transfer,active=true,watch
-    function current(){
-      const sessions=ctx.get('sessions')?.list.getSnapshot().byId||{}
-      const row=Object.values(sessions).find(s=>s.retainedBy?.mainView>0)
-      const ws=ctx.get('workspaces')?.list.getSnapshot().items.find(w=>w.sessionIds.includes(row?.id))
-      return {sid:row?.id,ws}
+  // One reading of DSLINK's status for everything on this page.
+  const status=(()=>{
+    let last={},timer,serial=0
+    const readers=new Set()
+    function set(s){last=s;serial++;for(const f of [...readers])f()}
+    async function read(){
+      clearTimeout(timer)
+      const n=serial
+      let s
+      try{s=await api()}catch{s={error:'未连接本机插件'}}
+      if(n===serial&&readers.size)set(s) // unless an action has already brought something newer
+      if(readers.size)timer=setTimeout(read,document.hidden?10000:2500)
     }
-    function sync(){
-      if(!last||!selectedWorkspace)return
-      const {sid,ws}=current()
-      if(!ws||!sid||selectedSession===sid)return
-      if(transfer)transfer.abort()
-      selectedWorkspace=ws.workspaceId
-      selectedSession=sid
-      reply({result:true,seq:last,workspace:selectedWorkspace,title:ws.title,path:ws.path,session:sid})
-    }
-    async function receive(event){
-      if(event.source!==window.parent||event.origin!==origin||event.data?.ns!==ns)return
-      const {cmd,seq,workspace,session,path}=event.data
-      if(cmd==='ping')return ready()
-      if(cmd==='upload'){
-        const {file}=event.data
-        if(seq!==last || selectedWorkspace!==workspace || !(file instanceof File)||transfer||current().ws?.workspaceId!==workspace){
-          reply({seq,upload:'当前项目已变化，请重新选择文件。'})
-          return
+    return {get:()=>last,set,subscribe(f){readers.add(f);if(readers.size===1)read();return ()=>{readers.delete(f);if(!readers.size)clearTimeout(timer)}}}
+  })()
+  // DSH recognises stream failures by this mark: "carrier" is retried, "remote" is an answer.
+  const failure=(kind,message,extra)=>Object.assign(Error(message),{dshRemoteStreamFailure:{kind,...extra}})
+  const lost=()=>failure('carrier','DSLINK: connection lost')
+  const sleep=(ms,signal)=>new Promise(ok=>{const t=setTimeout(ok,ms);signal?.addEventListener('abort',()=>{clearTimeout(t);ok()},{once:true})})
+  // Lets the page draw. Unlike a timer it is not slowed down in a background tab.
+  const breathe=()=>new Promise(ok=>{const c=new MessageChannel();c.port1.onmessage=()=>{c.port1.close();ok()};c.port2.postMessage(0)})
+  const abortable=(promise,signal)=>new Promise((ok,no)=>{promise.then(ok,no);signal.addEventListener('abort',()=>no(signal.reason),{once:true})})
+  function queue(){
+    const items=[]
+    let wake,error,ended=false
+    return {
+      push(v){items.push(v);wake?.()},fail(e){error??=e;wake?.()},end(){ended=true;wake?.()},
+      waiting:()=>items.length,
+      async next(){
+        for(;;){
+          if(items.length)return {value:items.shift()}
+          if(error)throw error
+          if(ended)return {done:true}
+          await new Promise(ok=>{wake=ok})
         }
-        const controller=new AbortController()
-        transfer=controller
-        try{
-          const response=await fetch('api/dsh-link-upload',{
-            method:'POST',headers:{'x-workspace-id':workspace,'x-link-action':'1','x-file-name':encodeURIComponent(file.name),'content-type':'application/octet-stream'},
-            body:file,signal:controller.signal
-          })
-          if(!response.ok)throw Error()
-          const saved=await response.json()
-          reply({seq,upload:'已上传 · '+saved.name})
-        }catch{reply({seq,upload:'上传失败，请检查文件名、权限与连接。'})}
-        finally{transfer=undefined}
-        return
       }
-      if(cmd!=='navigate'||last===seq)return
-      transfer?.abort();selectedWorkspace=null;last=seq
-      try{
-        const ws=ctx.get('workspaces'),nav=ctx.get('uiWorkspace')
-        const item=path?await ws.create({path}):ws.list.getSnapshot().items.find(w=>w.workspaceId===workspace)
-        if(!item || last!==seq)throw Error()
-        let selected=session
-        if(session){
-          if(!item.sessionIds.includes(session))throw Error()
-          nav.openSession(session)
-        }else await nav.openWorkspace(item.workspaceId,id=>{selected=id})
-        if(last===seq){
-          selectedWorkspace=item.workspaceId
-          selectedSession=selected
-          if(!watch)watch=ctx.get('sessions').list.subscribe(()=>queueMicrotask(sync))
-        }
-        if(last===seq)reply({result:true,seq,workspace:item.workspaceId,title:item.title,path:item.path,session:selected})
-      }catch{reply({result:false,seq})}
     }
-    function ready(){
-      if(!active)return
-      if(ctx.get('workspaces')?.list.getSnapshot()?.phase==='ready' && ctx.get('sessions')?.list.getSnapshot()?.phase==='ready' && ctx.get('uiWorkspace'))reply({ready:true})
-    }
-    window.addEventListener('message',receive)
-    ready()
-    return ()=>{active=false;watch?.();transfer?.abort();observe.disconnect();style.remove();window.removeEventListener('message',receive)}
   }
-  const paths={
-    upload:'M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5',
-    folder:'M2 6a2 2 0 0 1 2-2h5l3 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z',
-    opened:'M3 18V6a2 2 0 0 1 2-2h4l3 3h7a2 2 0 0 1 2 2M2 20l2-10h19l-3 10z',
-    plus:'M5 12h14M12 5v14',
-    add:'M3 19V6a2 2 0 0 1 2-2h4l3 3h8v4M3 19h9m6-6v8m-4-4h8',
-    sync:'M20 11a8 8 0 1 0-2 6M20 5v6h-6',
-    settings:'M3 7h5m4 0h9M3 17h10m4 0h4M8 7a2 2 0 1 0 4 0a2 2 0 1 0-4 0m5 10a2 2 0 1 0 4 0a2 2 0 1 0-4 0',
-    down:'m6 9 6 6 6-6',right:'m9 6 6 6-6 6',close:'M5 5l14 14M5 19 19 5',
-    cloud:'M6 18a4.5 4.5 0 0 1-.5-9A6.5 6.5 0 0 1 18 9a4.5 4.5 0 0 1 0 9Z'
-  }
-  function icon(id,w=16){return h('svg',{width:w,height:w,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',strokeWidth:1.7,strokeLinecap:'round',strokeLinejoin:'round','aria-hidden':true},h('path',{d:paths[id]}))}
-  const action=(label,id,onClick)=>h('button',{className:'dl-icon',title:label,'aria-label':label,onClick},icon(id))
-  const text=(s)=>h('span',{className:'dl-text'},s)
-  function age(t){
-    const n=Math.max(0,Math.floor((Date.now()-t)/60000))
-    return n<1?'刚刚':n<60?n+' 分钟':n<1440?Math.floor(n/60)+' 小时':Math.floor(n/1440)+' 天'
-  }
-  const css=`
-  .dl{--muted:var(--dsw-alias-label-tertiary,#84878d);--hover:var(--dsw-alias-interactive-bg-hover,#8882);font:inherit;color:var(--dsw-alias-label-primary,inherit);min-width:0}
-  .dl button{background:none;font:inherit;color:inherit;cursor:pointer;padding:0;border:0;display:flex;align-items:center;text-align:left;gap:7px;min-width:0}
-  .dl svg{flex:none}
-  .dl button:focus-visible{outline:2px solid #5582ff;outline-offset:-2px}
-  .dl-list{margin:7px 0 26px;flex:none}
-  .dl-row,.dl-title,.dl-bar{display:flex;align-items:center;gap:4px}
-  .dl-row,.dl-title{padding:0 4px 0 var(--dsh-sidebar-row-padding,10px);min-height:34px;border-radius:var(--dsw-radius-md,8px)}
-  .dl-title{height:36px;color:var(--muted);font-size:14px;padding-right:0;margin-right:-2px}
-  .dl .dl-icon{height:27px;width:27px;justify-content:center;flex:none;border-radius:6px;color:var(--dsw-alias-label-secondary,inherit)}
-  body:has(.dl-shell) [data-slot="sidebar.workspaces"] [aria-selected="true"]{background:transparent!important}
-  body:has(.dl-shell) [data-slot="sidebar.workspaces"] [class*="_folderActive"]{color:var(--dsw-alias-label-tertiary)!important}
-  .dl-row:hover,.dl button.dl-icon:hover,.dl .dl-on{background:var(--hover)}
-  .dl-row>button:first-child,.dl-title>button:first-child{flex:1;align-self:stretch}
-  .dl-row>button:first-child>svg{color:var(--muted)}
-  .dl-row[data-current] button:first-child svg,.dl-live{color:var(--dsw-alias-state-business-primary,#477fff)}
-  .dl-text{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .dl small{font-size:12px;color:var(--muted);white-space:nowrap;max-width:45%;overflow:hidden;text-overflow:ellipsis}
-  .dl-session{padding-left:calc(var(--dsh-sidebar-row-padding,10px) + 23px);padding-right:9px}
-  .dl-path{padding:6px 10px;font-size:13px;color:var(--muted);overflow-wrap:anywhere}
-  .dl .dl-more{font-size:12px;margin:4px 0 6px 34px;color:var(--muted)}
-  .dl-shell{position:fixed;right:0;bottom:0;top:0;display:flex;flex-direction:column;background:var(--dsw-specific-main-fill,Canvas);z-index:90;color:CanvasText}
-  .dl-bar{height:41px;flex:none;padding:0 14px;gap:9px;border-bottom:1px solid #8883;font-size:13px;-webkit-app-region:drag}
-  .dl-bar button,.dl-bar span{-webkit-app-region:no-drag}
-  .dl-shell iframe{border:0;flex:1;min-height:0;width:100%;background:Canvas}
-  .dl-mask{position:absolute;inset:41px 0 0;background:Canvas;display:grid;place-content:center;justify-items:center;gap:15px;font-size:14px}
-  .dl-dialog{position:fixed;inset:0;background:#0005;display:grid;place-items:center;z-index:10001}
-  .dl-box{box-shadow:0 18px 70px #0003;color:CanvasText;background:Canvas;border-radius:18px;padding:22px;width:min(430px,90vw);display:grid;gap:14px;font-size:14px;max-height:85vh;overflow:auto}
-  .dl-box input,.dl-box select,.dl button.dl-button{border:1px solid #8885;border-radius:8px;padding:8px 12px;color:inherit;font:inherit;background:transparent;min-width:0}
-  .dl button.dl-primary{background:#3864da;color:white;justify-content:center}
-  .dl-box p{margin:0;line-height:1.6;overflow-wrap:anywhere}
-  .dl-box .dl-bar{padding:0;height:32px;border:0}
-  .dl-msg{color:#c6633c}
-  .dl button:disabled{opacity:.55;cursor:default}
-  .dl-code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.06em}
-  [data-slot="sidebar.workspaces"]:has(+.dl-list)>div{max-height:min(58cqh,calc(100cqh - 92px))!important}
-  `
-  function Panel({target,lost,close,success}){
-    const [url,setUrl]=state(''),[error,fail]=state(''),[done,finish]=state(0)
-    const frame=ref(),shell=ref(),latest=ref(target),ack=ref(0),picker=ref(),pinned=ref()
-    const [transfer,report]=state('')
-    function chooseFile(e){
-      const file=e.target.files?.[0]
-      e.target.value=''
-      if(!file||pinned.current!==latest.current)return
-      if(file.size>8*1024*1024){report('超过单文件 8 MiB 上限');return}
-      report('上传中…')
-      frame.current.contentWindow.postMessage({ns,cmd:'upload',seq:target.seq,workspace:target.workspace,file},new URL(url).origin)
-    }
-    effect(()=>{
-      if(!transfer)return
-      const timer=setTimeout(()=>report(transfer==='上传中…'?'上传超时，请核对远程目录':''),transfer==='上传中…'?90000:5000)
-      return ()=>clearTimeout(timer)
-    },[transfer])
-    latest.current=target
-    effect(()=>{
-      let active=true
-      api('embed',{to:target.host}).then(v=>{if(active){if(v.url)setUrl(v.url);else fail('无法连接主机')}}).catch(()=>{if(active)fail('连接失败')})
-      return ()=>{active=false}
-    },[target.host])
-    effect(()=>{
-      const side=document.querySelector('[data-slot="sidebar"]')?.parentElement
-      const position=()=>{shell.current.style.left=Math.max(0,side?.getBoundingClientRect().right||0)+'px'}
-      const ro=new ResizeObserver(position)
-      if(side)ro.observe(side)
-      position()
-      const local=e=>{
-        if(e.target.closest('[data-slot="sidebar"]')&&!e.target.closest('.dl'))close()
-      }
-      document.addEventListener('pointerdown',local,true)
-      return ()=>{ro.disconnect();document.removeEventListener('pointerdown',local,true)}
-    },[])
-    effect(()=>{
-      if(!url)return
-      fail('');report('')
-      const origin=new URL(url).origin
-      const send=(cmd,extra)=>frame.current?.contentWindow?.postMessage({ns,cmd,...extra},origin)
-      const listen=e=>{
-        if(e.origin!==origin||e.source!==frame.current?.contentWindow||e.data?.ns!==ns)return
-        const msg=e.data
-        if(msg.seq===target.seq&&typeof msg.upload==='string'){report(msg.upload);return}
-        if(msg.ready && ack.current!==target.seq)send('navigate',target)
-        if(msg.seq!==target.seq||typeof msg.result!=='boolean')return
-        ack.current=msg.seq
-        clearInterval(timer)
-        clearTimeout(timeout)
-        if(msg.result){
-          finish(msg.seq)
-          success(msg)
-        }else fail('打开失败，请检查远端路径或刷新会话列表。')
-      }
-      const ping=()=>send('ping')
-      const timer=setInterval(ping,350)
-      const timeout=setTimeout(()=>{clearInterval(timer);fail('等待远程工作区超时，请检查主机版本与连接。')},90000)
-      window.addEventListener('message',listen)
-      ping()
-      return ()=>{clearInterval(timer);clearTimeout(timeout);window.removeEventListener('message',listen)}
-    },[url,target.seq])
-    return createPortal(h('section',{className:'dl dl-shell',ref:shell,'aria-label':'远程会话'},
-      h('header',{className:'dl-bar'},icon('cloud',17),h('strong',null,target.name),h('small',null,'/'),
-        h('span',{className:'dl-text',title:target.pathLabel},target.title||target.path),lost?h('small',{className:'dl-msg',role:'status'},'连接中断，正在重新连接…'):transfer&&h('small',{title:transfer,role:'status'},transfer),
-        h('input',{type:'file',hidden:true,ref:picker,onChange:chooseFile}),
-        done===target.seq&&h('button',{style:{fontSize:13},disabled:transfer==='上传中…',title:'从本机上传到当前远程项目根目录，最多 8 MiB',onClick:()=>{pinned.current=target;picker.current.click()}},icon('upload',15),'上传到项目'),
-        h('small',{title:'内容只在两台设备上解密'},(target.via==='lan'?'局域网':'公网中转')+' · 端到端加密'),action('返回本机','close',close)),
-      url&&h('iframe',{ref:frame,title:'远程工作区 · '+target.name,src:url,referrerPolicy:'no-referrer',sandbox:'allow-scripts allow-same-origin allow-forms allow-downloads'}),
-      (error||done!==target.seq)&&h('div',{className:'dl-mask'},error||'正在打开远程工作区…',
-        h('button',{className:'dl-button',onClick:close},'返回本机'))),document.body)
-  }
+  const sessionIds=/session-[0-9a-z-]{20,80}/g
 
-  const card={display:'grid',gap:12,border:'1px solid #8884',borderRadius:13,padding:18,minWidth:0}
-  const field={boxSizing:'border-box',width:'100%',background:'transparent',color:'inherit',font:'inherit',padding:'9px 12px',borderRadius:8,border:'1px solid #8886'}
-  const line={display:'flex',alignItems:'center',gap:12,justifyContent:'space-between',flexWrap:'wrap'}
-  const soft={opacity:.72}
-  // Local network: this computer as a server, servers nearby, and the devices that belong together.
-  function Lan({lan,act,busy}){
-    const [codes,enter]=state({}),[address,edit]=state(''),[manual,open]=state(false),[sure,ask]=state('')
-    if(lan.error)return h('div',{style:card},h('strong',null,'局域网'),h('div',{className:'dl-msg'},lan.error))
-    const {members,nearby,servers,pairing}=lan,online=members.filter(m=>m.online).length
-    const button=(label,onClick,primary,off)=>h('button',{className:'dl-button'+(primary?' dl-primary':''),disabled:busy||off,onClick},label)
-    const confirm=(key,label,again,run)=>button(sure===key?again:label,()=>{if(sure===key){ask('');run()}else ask(key)})
-    const ready=v=>(v||'').replace(/[^a-z0-9]/gi,'').length===8
-    const join=(key,to)=>h('div',{style:{display:'flex',gap:8,flexWrap:'wrap'}},
-      h('input',{className:'dl-code','aria-label':'配对码',placeholder:'对方显示的配对码',value:codes[key]||'',disabled:busy,maxLength:12,autoComplete:'off',spellCheck:false,
-        style:{...field,width:190},onChange:e=>enter({...codes,[key]:e.target.value.toUpperCase()}),
-        onKeyDown:e=>{if(e.key==='Enter'&&ready(codes[key])&&to)act('lan-join',{to,code:codes[key]})}}),
-      button(members.length?'合并网络':'加入',()=>act('lan-join',{to,code:codes[key]}),true,!ready(codes[key])||!to))
-    return h('div',{style:card},
-      h('div',{style:line},h('strong',null,'局域网'),h('span',{role:'status',style:online?{color:'#119270'}:soft},members.length?'● 在线 '+online+' / '+members.length+' 台':lan.running?'● 等待设备加入':'未加入')),
-      h('div',{style:soft},'同一网络里的电脑可以直接互连，不需要公网服务器。配对后的设备互为远程工作区，可以打开彼此的全部项目并执行命令，重启后保持。'),
-      h('div',{style:line},h('span',null,'把这台电脑作为本地服务端'),
-        h('button',{className:'dl-button'+(lan.serve?'':' dl-primary'),role:'switch','aria-checked':lan.serve,'aria-label':'本地服务端',disabled:busy,onClick:()=>act('lan-serve',{on:!lan.serve})},lan.serve?'关闭':'开启')),
-      lan.running&&(pairing?h('div',{style:{display:'grid',gap:6}},
-          h('div',{style:line},h('span',{className:'dl-code',style:{fontSize:26,fontWeight:600},'aria-label':'配对码'},pairing.code),button('换一个',()=>act('lan-code'))),
-          h('div',{style:soft},'在另一台电脑的「设置 → DSLINK」中查找附近的服务端，选择 '+lan.name+' 并输入配对码。'+Math.max(1,Math.ceil((pairing.until-Date.now())/60000))+' 分钟内有效，可连续添加多台。'))
-        :h('div',{style:line},h('span',{style:soft},'添加新设备需要配对码'),button('生成配对码',()=>act('lan-code')))),
-      lan.running&&lan.addresses.length>0&&h('div',{style:soft},'本机地址 '+lan.addresses.join('、')),
-      servers.length>1&&h('div',null,servers.length+' 台本地服务端已自动合并为一个网络：'+servers.map(x=>x.name).join('、')+'。关闭其中任意一台，其余设备仍保持互连。'),
-      nearby.map(n=>h('div',{key:n.id,style:{display:'grid',gap:8,borderTop:'1px solid #8883',paddingTop:12}},
-        h('div',null,h('strong',null,n.name),h('span',{style:soft},members.length?'　另一个局域网网络。合并后，两边的所有设备互相可见。':'　附近的本地服务端')),
-        h('small',{className:'dl-code',style:{maxWidth:'none'}},'验证码 '+n.code),join(n.id,n.id))),
-      manual&&h('div',{style:{display:'grid',gap:8,borderTop:'1px solid #8883',paddingTop:12}},
-        h('input',{'aria-label':'对方地址',style:field,placeholder:'对方显示的本机地址，例如 192.168.1.5',value:address,disabled:busy,onChange:e=>edit(e.target.value)}),join('manual',address.trim())),
-      h('div',{style:{...line,justifyContent:'flex-start'}},button(lan.searching?'正在查找…':'查找附近的服务端',()=>act('lan-find'),false,lan.searching),
-        button(manual?'收起':'手动输入地址',()=>open(!manual))),
-      lan.searching&&!nearby.length&&h('div',{style:soft},'没有看到对方时，请确认它已开启本地服务端，且两台电脑的防火墙允许 DSH 使用局域网。访客 Wi-Fi 通常会隔离设备。'),
-      members.length>0&&h('div',{role:'group','aria-label':'局域网设备',style:{display:'grid',gap:10,borderTop:'1px solid #8883',paddingTop:12}},
-        members.map(m=>h('div',{key:m.id,style:line},h('div',{style:{minWidth:0}},h('div',null,h('span',{style:{color:m.online?'#119270':'#8889'}},'● '),m.name),
-          h('small',{className:'dl-code',style:{maxWidth:'none'}},m.code)),confirm(m.id,'移除','确认移除',()=>act('lan-remove',{to:m.id})))),
-        h('div',{style:line},h('span',{style:soft},'移除会同步到所有设备'),confirm('leave','退出这个网络','确认退出',()=>act('lan-leave')))),
-      lan.notice&&h('div',{className:'dl-msg',role:'status'},lan.notice))
-  }
-  function Settings(){
-    const [info,set]=state({}),[address,edit]=state(''),[busy,working]=state(false),[notice,note]=state(''),[time,stamp]=state('')
-    const initialized=ref(false),serial=ref(0)
-    async function check(save=false){
-      const n=++serial.current
-      try{
-        const s=await api(save?'configure':'settings',{address})
-        if(n!==serial.current)return
-        set(s)
-        if(!initialized.current||save&&!s.issue){edit(s.address||'');initialized.current=true}
-        if(s.issue)note(s.issue)
-        stamp(new Date().toLocaleTimeString())
-      }catch{if(n===serial.current)note('无法读取本机连接状态')}
+  /* One WebSocket, many streams, in DSH's own framing. With `pause` it never gives up: streams wait for the
+     next connection, and pause(n) decides when attempt n may start. */
+  function mux(dial,{pause,seen,live}={}){
+    const streams=new Map()
+    let socket,opening,count=0,closed=false
+    function drop(s){
+      if(socket===s){socket=undefined;live?.(false)}
+      for(const [id,x] of streams)if(x.s===s){streams.delete(id);x.q.fail(lost())}
     }
-    effect(()=>{
-      if(busy)return
-      check()
-      const t=setInterval(()=>check(),2500)
-      return ()=>clearInterval(t)
-    },[busy])
-    async function save(){
-      note('');working(true)
-      await check(true)
-      working(false)
-    }
-    async function act(op,fields){
-      note('');working(true)
-      serial.current++
-      try{
-        const s=await api(op,fields)
-        if(s.lan)set(old=>({...old,...s}))
-        note(s.issue||s.error||'')
-      }catch{note('操作失败，请重试')}
-      working(false)
-    }
-    async function copy(value){
-      try{await navigator.clipboard.writeText(value);note('已复制')}
-      catch{note('请选中文本后手动复制')}
-    }
-    if(info.remote)return h('p',null,'请在本机 DSH 设置中管理连接。')
-    const status=info.self?'已连接 · '+info.self:info.error||(info.pub||info.managed?'连接中…':'尚未配置')
-    const button=(label,fn,primary=false)=>h('button',{className:'dl-button'+(primary?' dl-primary':''),disabled:busy,onClick:fn},label)
-    return h('div',{className:'dl',style:{display:'grid',padding:'16px 4px 42px',gap:18,fontSize:14,lineHeight:1.6}},
-      h('style',null,css),
-      h('strong',{style:{fontSize:20}},'DSLINK'),
-      notice&&h('div',{role:'status',className:notice==='已复制'?undefined:'dl-msg'},notice),
-      info.lan&&h(Lan,{lan:info.lan,act,busy}),
-      h('div',{style:card},
-        h('div',{style:line},h('strong',null,'公网服务端'),h('span',{role:'status',style:{color:info.self?'#119270':'inherit'}},'● '+status)),
-        h('div',{style:soft},'设备不在同一网络时，经自己的服务器互连。服务器只转发密文，看不到内容，也不保存会话。'),
-        info.managed?h('div',null,'当前实例使用外部 SSH 配置。保留已有密钥和连接。'):
-        h(R.Fragment,null,
-          h('input',{'aria-label':'服务端地址',style:field,placeholder:'粘贴服务端安装后显示的连接地址',value:address,disabled:busy,onChange:e=>edit(e.target.value)}),
-          h('div',{style:soft},info.pinned?'已固定服务器指纹，指纹不符会拒绝连接。':'连接地址由服务端命令 dslink address 显示，形如 主机:端口#指纹。只填 主机:端口 时，首次连接会信任并记录指纹。'),
-          h('div',{style:line},button(busy?'正在处理…':info.pub?'保存并重新连接':'生成密钥并连接',save,true),
-            h('span',null,info.pub?'沿用本机密钥，重新连接会关闭共享':'私钥仅保存在本机'))),
-        info.pub&&h(R.Fragment,null,h('div',{style:line},h('strong',null,'设备公钥'),button('复制公钥',()=>copy(info.pub))),
-          h('textarea',{readOnly:true,value:info.pub,rows:3,'aria-label':'设备公钥',style:{...field,fontFamily:'monospace',resize:'vertical',wordBreak:'break-all'}}),
-          !info.self&&h(R.Fragment,null,h('div',null,'请在服务端以管理员身份执行登记命令。登记成功后，本机会自动重连。'),
-            button('复制服务端登记命令',()=>copy("dslink register '"+info.pub+"'"))))),
-      info.lan?.code&&h('div',{style:card},h('div',{style:line},h('strong',null,'本机验证码'),h('span',{className:'dl-code'},info.lan.code)),
-        h('div',{style:soft},'设备之间端到端加密。想确认没有被冒充时，核对其他电脑上为本机显示的验证码，应与这里完全一致。')),
-      h('div',{style:soft},'自动刷新 · '+(time||'检测中')))
-  }
-  function Entry({wide}){
-    const [data,set]=state({}),[catalogs,catalog]=state({}),[dialog,show]=state(''),[err,fail]=state('')
-    const [mount,place]=state(null),[target,select]=state(null),[fold,collapse]=state({}),[more,expand]=state({})
-    const [destination,choose]=state(''),[path,edit]=state(''),[rev,refresh]=state(0)
-    const seq=ref(0),current=ref(null)
-    current.current=target
-    function close(){select(null)}
-    const hosts=data.hosts||[],byId=Object.fromEntries(hosts.map(d=>[d.id,d]))
-    const ids=hosts.map(d=>d.id).join(',')
-    const reload=()=>refresh(v=>v+1)
-    effect(()=>{
-      const find=()=>place(document.querySelector('[data-slot="sidebar.workspaces"]')?.parentElement)
-      find()
-      const ro=new MutationObserver(()=>{if(!document.querySelector('.dl-list'))find()})
-      const side=document.querySelector('[data-slot="sidebar"]')
-      if(side)ro.observe(side,{childList:true,subtree:true})
-      return ()=>ro.disconnect()
-    },[wide])
-    effect(()=>{
-      let ok=true,t
-      async function update(){
-        try{
-          const s=await api()
-          if(!ok)return
-          set(s)
-          // The connection is kept for a while when a device drops out, so the open window is too.
-          if(current.current&&!s.hosts?.some(d=>d.id===current.current.host)&&!s.opened?.includes(current.current.host))close()
-        }catch{if(ok){set({error:'未连接本机插件'});close()}}
-        if(ok)t=setTimeout(update,5000)
-      }
-      update()
-      return ()=>{ok=false;clearTimeout(t)}
-    },[])
-    effect(()=>{
-      let ok=true,t
-      async function load(){
-        await Promise.all(hosts.map(async ({id})=>{
-          let got={}
-          try{got=await api('catalog',{to:id})}catch{}
-          if(ok)catalog(old=>({...old,[id]:got.workspaces||{problem:got.problem||'读取失败，请稍后重试'}}))
-        }))
-        if(ok)t=setTimeout(load,document.hidden?45000:15000)
-      }
-      load()
-      return ()=>{ok=false;clearTimeout(t)}
-    },[ids,rev])
-    function go(host,w,session,dir){
-      const next={seq:++seq.current,host,name:byId[host]?.name||'',via:byId[host]?.via,workspace:w?.id,session,title:w?.title,pathLabel:w?.path,path:dir}
-      select(next)
-      show('');fail('')
-    }
-    function success(m){
-      select(old=>old&&old.seq===m.seq?{...old,session:m.session,workspace:m.workspace,title:m.title,pathLabel:m.path,path:undefined}:old)
-      reload()
-    }
-    async function act(op,to){
-      try{
-        const s=await api(op,{to})
-        if(!s.hosts)fail(s.error||'操作失败，请重试')
-        else{set(s);show('');fail(s.issue||'');if(to===current.current?.host)close()}
-      }catch{fail('操作失败，请重试')}
-    }
-    async function trust(name,code){
-      try{const s=await api('trust',{to:name,code});if(s.hosts){set(s);reload()}}catch{fail('操作失败，请重试')}
-    }
-    async function permit(ids){
-      set(old=>({...old,allow:ids}))
-      try{
-        const s=await api('allow',{allow:ids})
-        if(!s.hosts)fail(s.error||'保存失败，请重试')
-        else{set(s);fail(s.issue||'')}
-      }catch{fail('保存失败，请重试')}
-    }
-    if(data.remote)return h('span',{style:{fontSize:12}},wide?'远程执行':'↗')
-    const allowed=data.allow||[],clients=data.clients||[],codes=data.codes||{},changed=Object.entries(data.changed||{}),mates=data.lan?.members||[]
-    const candidates=[...new Set([...allowed,...clients])].filter(id=>id!==data.self)
-    const change=k=>collapse(old=>({...old,[k]:!old[k]}))
-    const projects=hosts.flatMap(({id:host,name,via})=>{
-      const rows=catalogs[host],where=name+(via==='lan'?'（局域网）':'')
-      if(!rows?.length)return [h('div',{className:'dl-path',key:host},name+' · '+(rows?.problem||(rows?'尚未添加目录':'正在读取…')))]
-      return rows.map(w=>{
-        const key=host+'/'+w.id
-        const chosen=target?.host===host&&target.workspace===w.id
-        const list=w.sessions
-        const visible=more[key]?list:list.filter((s,i)=>i<5||(chosen&&s.id===target.session))
-        return h('div',{key,'data-remote-host':host},
-          h('div',{className:'dl-row','data-current':chosen?'':undefined},
-            h('button',{title:where+' · '+w.path,onClick:()=>list.length?change(key):go(host,w),'aria-expanded':!fold[key]},
-              icon(fold[key]?'folder':'opened'),text(w.title==='default-workspace'?'默认工作区':w.title),h('small',null,name)),
-            action('新建远程会话 · '+w.title,'plus',()=>go(host,w))),
-          !fold[key]&&visible.map(s=>h('div',{key:s.id,className:'dl-row dl-session'+(chosen&&target.session===s.id?' dl-on':'')},
-            h('button',{onClick:()=>go(host,w,s.id),title:s.title,'aria-current':chosen&&target.session===s.id?'page':undefined},
-              s.running&&h('span',{className:'dl-live'},'●'),text(s.title),h('small',null,age(s.time))))),
-          !fold[key]&&list.length>5&&h('button',{className:'dl-more',onClick:()=>expand(old=>({...old,[key]:!old[key]}))},more[key]?'收起':'全部 '+list.length+' 条会话'))
+    const attempt=()=>new Promise((ok,no)=>{
+      const s=dial()
+      s.addEventListener('open',()=>{
+        if(closed)return s.close()
+        socket=s;live?.(true);ok(s)
+      },{once:true})
+      s.addEventListener('close',()=>{drop(s);no(lost())},{once:true})
+      s.addEventListener('message',e=>{
+        const m=JSON.parse(e.data),q=streams.get(m.streamId)?.q
+        if(!q)return
+        seen?.(e.data)
+        if(m.type==='item')return q.push(m.value)
+        streams.delete(m.streamId)
+        if(m.type==='end')q.end()
+        else q.fail(failure('remote',m.error.message,{code:m.error.code,details:m.error.details}))
       })
     })
-    const header=h('div',{className:'dl-title'},
-      h('button',{'aria-expanded':!fold.all,onClick:()=>change('all')},'远程工作区',icon(fold.all?'right':'down',13)),
-      action('刷新远程项目','sync',reload),action('连接与共享','settings',()=>show('manage')),
-      action('添加远程目录','add',()=>{choose(hosts[0]?.id||'');edit('');show('add')}))
-    const empty=h('div',{className:'dl-path'},mates.length||data.lan?.running?'暂无其他设备在线':data.error||data.problem||(data.self?'暂无可访问的在线设备':'等待 SSH 连接…'))
-    const list=wide&&mount&&createPortal(h('section',{className:'dl dl-list','aria-label':'远程工作区'},header,!fold.all&&(projects.length?projects:empty)),mount)
-    const btn=(label,onClick,primary)=>h('button',{className:'dl-button'+(primary?' dl-primary':''),onClick},label)
-    const modal=dialog&&createPortal(h('div',{className:'dl dl-dialog',onClick:()=>show('')},
-      h('div',{className:'dl-box',role:'dialog','aria-modal':true,onClick:e=>e.stopPropagation()},
-        h('div',{className:'dl-bar'},h('strong',{className:'dl-text'},dialog==='add'?'添加远程目录':'连接与共享'),action('关闭','close',()=>show(''))),
-        dialog==='add'?(hosts.length?h(R.Fragment,null,
-          h('select',{'aria-label':'远程主机',value:destination,onChange:e=>choose(e.target.value)},...hosts.map(d=>h('option',{value:d.id,key:d.id},d.name))),
-          h('input',{autoFocus:true,'aria-label':'远程目录',placeholder:'远程已有目录的绝对路径',value:path,onChange:e=>edit(e.target.value)}),
-          h('p',null,'该目录须已在目标主机上存在。添加后会打开远端会话。'),
-          btn('添加并打开',()=>{if(path.trim()&&byId[destination])go(destination,null,null,path.trim())},true)):empty):
-        h(R.Fragment,null,
-          mates.length>0&&h('p',null,'局域网 · 与 '+mates.length+' 台设备互相共享（'+mates.map(m=>m.name).join('、')+'），可在 设置 → DSLINK 中移除'),
-          h('p',null,data.self?'公网 · 本机名为 '+data.self+'，在线 '+data.online.length+' 台':'公网 · '+(data.error||data.problem||'正在连接')),
-          changed.map(([name,code])=>h('div',{key:'changed-'+name,style:{display:'grid',gap:8}},
-            h('p',{className:'dl-msg'},name+' 的身份与上次不同，已拒绝连接。若它重装过系统或插件，请核对它「设置 → DSLINK」中的本机验证码是否为：'),
-            h('p',{className:'dl-code'},code),btn('验证码一致，重新信任',()=>trust(name,code)))),
-          ...(data.opened||[]).map(host=>h('div',{key:host,className:'dl-bar'},text('已打开 · '+(byId[host]?.name||host)),btn('断开',()=>act('close',host)))),
-          candidates.length?h('div',{role:'group','aria-label':'允许访问本机的设备',style:{display:'grid',gap:8}},
-            h('p',null,'允许经公网访问本机的设备。开启共享后，勾选的设备可完全控制本机 DSH。'),
-            candidates.map(id=>h('label',{key:id,style:{display:'flex',gap:8,alignItems:'center'}},
-              h('input',{type:'checkbox',checked:allowed.includes(id),onChange:e=>permit(e.target.checked?[...allowed,id]:allowed.filter(x=>x!==id))}),
-              h('span',{style:{minWidth:0}},h('span',null,id+(clients.includes(id)?'':'（离线）')),codes[id]&&h('small',{className:'dl-code',style:{display:'block',maxWidth:'none'},title:'应与该设备「设置 → DSLINK」中的本机验证码一致'},codes[id]))))):
-            data.self?h('p',null,'没有其他设备在线。让另一台设备连接同一服务端后，可在这里授权它访问本机。'):null,
-          data.active?.length&&!data.sharing?h('p',null,'正在访问本机 · '+data.active.join('、')):null,
-          data.sharing?h(R.Fragment,null,h('p',null,'正在访问 · '+(data.active?.join('、')||'无')),btn('停止共享',()=>act('stop'))):
-          dialog==='confirm'?h(R.Fragment,null,h('p',{className:'dl-msg'},'这些设备将获得当前 DSH 实例的完整权限，包括所有项目、文件、命令和浏览器工具。'),btn('确认共享整个实例',()=>act('start'),true)):
-            data.allow?.length?btn('开启本机共享…',()=>show('confirm')):null),
-        err&&h('p',{className:'dl-msg'},err))),document.body)
-    return h(R.Fragment,null,h('style',null,css),list,modal,
-      target&&h(Panel,{key:target.host,target,lost:!byId[target.host],close,success}),
-      (!wide||!mount||data.sharing)&&h('div',{className:'dl'},h('button',{onClick:()=>show('manage'),title:'连接与共享',className:'dl-row'},icon('cloud'),wide&&(data.sharing?'正在共享本机':'远程工作区'))))
-  }
-  return {inject:['slots'],apply(ctx){
-    const parent=window.parent!==window&&sessionStorage.getItem('dsh-link-parent')
-    if(parent){
-      ctx.effect(()=>remote(ctx,parent),'dsh-link: embedded workspace')
-      return
+    async function persist(){
+      for(let n=0;!closed;n++){
+        await pause(n)
+        if(!closed)try{return await attempt()}catch{}
+      }
+      throw lost()
     }
-    ctx.slots.inject('settings.section',()=>ctx.slots.register({name:'settings.section',id:'dslink',order:26,label:()=> 'DSLINK'},Settings))
-    ctx.slots.inject('sidebar.footer.action',()=>ctx.slots.register({name:'sidebar.footer.action',id:'dsh-link',order:100,label:'远程工作区'},Entry))
+    function connect(){
+      if(socket)return Promise.resolve(socket)
+      if(closed)return Promise.reject(lost())
+      if(!opening){
+        opening=(pause?persist():attempt()).finally(()=>{opening=undefined})
+        opening.catch(()=>{})
+      }
+      return opening
+    }
+    async function* open(endpoint,payload,signal,uplink){
+      signal.throwIfAborted()
+      const q=queue(),id='dslink-'+(++count),stop=()=>q.fail(signal.reason),up=uplink?.[Symbol.asyncIterator]()
+      signal.addEventListener('abort',stop,{once:true})
+      let s
+      try{
+        s=await abortable(connect(),signal)
+        if(s!==socket)throw lost()
+        streams.set(id,{q,s})
+        const send=m=>{if(streams.has(id)&&s.readyState===1)s.send(JSON.stringify({streamId:id,...m}))}
+        send({type:'open',endpoint,payload})
+        if(up)(async()=>{
+          try{
+            for(let r;!(r=await up.next()).done;){if(!streams.has(id))return;send({type:'item',value:r.value})}
+            send({type:'end'})
+          }catch(e){q.fail(e)}
+        })()
+        for(;;){const r=await q.next();if(r.done)return;yield r.value}
+      }finally{
+        signal.removeEventListener('abort',stop)
+        if(streams.delete(id)&&s?.readyState===1)s.send(JSON.stringify({type:'cancel',streamId:id}))
+        // The next connection gets its own input, so the old one must not take a keystroke from it.
+        uplink?.close?.()
+        Promise.resolve(up?.return?.()).catch(()=>{})
+      }
+    }
+    return {open,
+      reset(){const s=socket;if(s){drop(s);s.close()}},
+      close(){closed=true;const s=socket;if(s){drop(s);s.close()}}}
+  }
+
+  const blank=()=>({items:[],archived:[],pinned:[]})
+  const MERGED=['$events','session/control','workspace/follow','sessionStatus/follow']
+  // What another device may announce to this page, and which of its questions reach the user. DSH also has
+  // events that run code or change settings in the page. Those stay on their own device.
+  const announced=/^(?:api-session\/(?:activity|added|error|removed|status)|agent-preset\/selected|goal\/activation-changed)$/
+  const asks=new Set(['approval/request','user-questions/request'])
+  // These name no session. They are answered by the device whose session is on screen.
+  const catalogs=new Set(['models/catalog','permissionPresets/catalog','agentPresets/list'])
+  // Text the user wrote is never looked at when deciding where a request goes.
+  const prose=new Set(['content','text','line','title','query','data'])
+
+  /* connection   DSH's connection service
+     rpcFor(id)   DSH's request client for another device
+     api(op,..)   DSLINK on this computer
+     status       the latest DSLINK status: {get(),subscribe(fn)}
+     screen()     the session on screen
+     settings()   whether DSH's settings are open
+     restart()    makes DSH open its own streams again
+     store        remembers which device was on screen and how devices are mixed in the sidebar */
+  function createNative({connection,rpcFor,api,status,screen,settings=()=>false,store=new Map(),restart=()=>{},onBlocked=()=>{},wait=4000,away=3000,leave=30000,again=60000}){
+    const before=connection.rpc.dslink,home=before?.home||connection.rpc
+    const known=new Map(),owner=new Map(),asked=new Map(),watchers=new Set(),trace=[]
+    const listeners=Object.fromEntries(MERGED.map(x=>[x,new Set()]))
+    const tell=(endpoint,frame)=>{for(const q of listeners[endpoint])q.push(frame)}
+    const emit=(event,...args)=>tell('$events',{type:'emit',event,args})
+    const note=(...x)=>{trace.push(x);if(trace.length>500)trace.shift()}
+    let snapshot=[],closed=false,begun=false,apart=false,shown
+    const reached=new Set()
+    const mine=blank(),devices=()=>[...known.values()].map(k=>k.d).filter(Boolean)
+
+    // ---- which device owns a session or workspace. This computer's own ids always win, and nobody can take
+    // over an id another device already has. An id that was only seen in passing gives way to a real claim.
+    const fresh=new Map()
+    let sending
+    function claim(d,id,sure=true){
+      const o=owner.get(id)
+      if(o&&(o.d===d||o.sure&&(d||!sure)||!sure)){if(o.d===d)o.sure||=sure;return o.d===d}
+      owner.set(id,{d,sure})
+      if(d&&id.startsWith('session-')){
+        if(!fresh.has(d.id))fresh.set(d.id,new Set())
+        fresh.get(d.id).add(id)
+        sending??=Promise.resolve().then(introduce)
+      }
+      return true
+    }
+    // Attachments and exports only name a session, so this computer has to know where each one lives.
+    async function introduce(){
+      sending=undefined
+      const list=[...fresh]
+      fresh.clear()
+      await Promise.all(list.map(([to,ids])=>api('own',{to,sessions:[...ids]}).catch(()=>{})))
+    }
+    const seen=d=>text=>{for(const [id] of text.matchAll(sessionIds))if(!owner.has(id))claim(d,id,false)}
+    const of=id=>owner.get(id)?.d
+    const current=()=>of(screen())
+    function locate(v,depth=0){
+      if(typeof v==='string')return of(v)
+      if(v&&typeof v==='object'&&depth<6)for(const [k,x] of Object.entries(v))if(!prose.has(k)){const d=locate(x,depth+1);if(d)return d}
+    }
+
+    // ---- order of the workspaces. Every device keeps the order of its own. Only how the devices are mixed
+    // is remembered here, as a list of device ids, '' being this computer.
+    const slots=()=>{try{const s=JSON.parse(store.get('dslink-order')||'[]');return Array.isArray(s)?s:[]}catch{return []}}
+    const keyOf=w=>of(w.workspaceId)?.id||''
+    function arranged(){
+      const left=new Map([['',[...mine.items]],...devices().map(d=>[d.id,d.items.map(d.view)])]),out=[]
+      for(const key of slots()){const w=left.get(key)?.shift();if(w)out.push(w)}
+      for(const [key,rest] of left)for(const w of rest){
+        const i=out.findLastIndex(x=>keyOf(x)===key)
+        out.splice(i<0?out.length:i+1,0,w)
+      }
+      return out
+    }
+    const all=()=>[mine,...devices()]
+    const base=()=>({items:arranged(),archivedSessionIds:all().flatMap(d=>d.archived),pinnedSessionIds:all().flatMap(d=>d.pinned)})
+    // Sets and orders are always sent whole, so they have to cover every device.
+    const whole=type=>type==='order'?{type,workspaceIds:arranged().map(w=>w.workspaceId)}
+      :type==='archived'?{type,archivedSessionIds:base().archivedSessionIds}:{type,pinnedSessionIds:base().pinnedSessionIds}
+    const redraw=()=>tell('workspace/follow',{type:'replace',value:base()})
+    const sorted=(items,ids)=>ids.map(id=>items.find(w=>w.workspaceId===id)).filter(Boolean)
+    // Takes one frame of a device's workspaces into account. Returns what the page should hear.
+    function follow(o,f,d){
+      const mineOnly=ids=>d?ids.filter(id=>claim(d,id)):(ids.forEach(id=>claim(undefined,id)),ids)
+      if(f.type==='baseline'||f.type==='replace'){
+        const v=f.value
+        for(const w of v.items)mineOnly([w.workspaceId,...w.sessionIds])
+        o.items=d?v.items.filter(w=>of(w.workspaceId)===d):v.items
+        o.archived=mineOnly(v.archivedSessionIds);o.pinned=mineOnly(v.pinnedSessionIds)
+        return [{type:d?'replace':f.type,value:base()}]
+      }
+      if(f.type==='upsert'){
+        const w=f.workspace,i=o.items.findIndex(x=>x.workspaceId===w.workspaceId)
+        mineOnly(w.sessionIds)
+        if(!mineOnly([w.workspaceId]).length)return []
+        o.items=i<0?[...o.items,w]:o.items.with(i,w)
+        return [{type:'upsert',workspace:d?d.view(w):w},...(i<0?[whole('order')]:[])]
+      }
+      if(f.type==='remove'){
+        if(d&&of(f.workspaceId)!==d)return []
+        o.items=o.items.filter(x=>x.workspaceId!==f.workspaceId)
+        return [f]
+      }
+      if(f.type==='order')o.items=sorted(o.items,f.workspaceIds)
+      else if(f.type==='archived')o.archived=mineOnly(f.archivedSessionIds)
+      else if(f.type==='pinned')o.pinned=mineOnly(f.pinnedSessionIds)
+      else return d?[]:[f]
+      return [whole(f.type)]
+    }
+
+    // ---- other devices
+    function device(k){
+      const life=new AbortController(),d={...blank(),id:k.id,name:k.name,sessions:new Map(),projections:new Map(),reads:new Map(),offline:false,rpc:rpcFor(k.id)}
+      let timer,first=true
+      const parts={}
+      d.ready=Promise.all(['list','workspaces'].map(x=>new Promise(ok=>{parts[x]=ok})))
+      d.suffix=()=>' · '+d.name
+      d.view=w=>({...w,title:(w.title==='default-workspace'?'默认工作区':w.title)+d.suffix()+(d.offline?'（离线）':'')})
+      function turn(offline){if(d.offline===offline)return;d.offline=offline;redraw();publish()}
+      d.link=mux(()=>connection.openWebSocket('/api/dsh-link.mux?to='+d.id),{
+        seen:seen(d),
+        live(on){
+          clearTimeout(timer)
+          note(on?'up':'down',d.name)
+          if(on)turn(false)
+          else timer=setTimeout(turn,away,true)
+        },
+        // While it is away there is nothing to try. After a gap it may have come back as another version.
+        async pause(n){
+          if(n)await sleep(Math.min(n*500,5000),life.signal)
+          while(!life.signal.aborted&&!present(d.id))await new Promise(ok=>{const stop=status.subscribe(()=>{stop();ok()});life.signal.addEventListener('abort',ok,{once:true})})
+          if(!first&&!life.signal.aborted){
+            const p=await api('peer',{to:d.id}).catch(()=>({}))
+            if(p.dsh&&p.dsh!==status.get().dsh)settle(k,p)
+          }
+          first=false
+        }
+      })
+      async function watch(endpoint,take,down){
+        for(let n=0;!life.signal.aborted;n++){
+          const since=Date.now()
+          try{for await(const f of d.link.open(endpoint,{args:{}},life.signal))take(f)}
+          catch(e){if(!life.signal.aborted)note('watch',d.name,endpoint,String(e.message))}
+          down?.()
+          if(Date.now()-since>10000)n=0
+          await sleep(Math.min(500*2**n,15000),life.signal)
+        }
+      }
+      // Announcements are passed on as they are. A whole list only tells what is new in it.
+      function put(s,announce){
+        if(!claim(d,s.sessionId))return
+        const old=d.sessions.get(s.sessionId)
+        d.sessions.set(s.sessionId,s)
+        if(announce||JSON.stringify(old)!==JSON.stringify(s))emit('api-session/added',s)
+      }
+      function gone(id){if(d.sessions.delete(id))emit('api-session/removed',id)}
+      d.refresh=async()=>{
+        const r=await d.rpc.call('/api','session/list',{args:{_request:{}}},life.signal)
+        if(!r.ok||life.signal.aborted)return
+        const now=new Set(r.value.items.map(s=>s.sessionId))
+        for(const id of [...d.sessions.keys()])if(!now.has(id))gone(id)
+        r.value.items.forEach(s=>put(s))
+        parts.list()
+      }
+      function withdraw(){for(const [id,x] of asked)if(x.d===d){asked.delete(id);tell('$events',{type:'cancel',eventId:id})}}
+      watch('$events',f=>{
+        if(f.type==='ready'){d.client=f.clientId;d.refresh().catch(()=>{});return}
+        // The page trusts these frames to be well formed and gives up its whole connection over one that is not.
+        if(f.type==='waterfall'){
+          if(!asks.has(f.event)||typeof f.eventId!=='string'||asked.has(f.eventId)||typeof f.agentId!=='string'||!f.request||typeof f.request!=='object'||'agent' in f.request||'signal' in f.request||!claim(d,f.agentId,false))return
+          const frame={type:'waterfall',event:f.event,eventId:f.eventId,agentId:f.agentId,request:f.request}
+          asked.set(f.eventId,{d,frame})
+          tell('$events',frame)
+        }else if(f.type==='cancel'){
+          if(asked.get(f.eventId)?.d===d){asked.delete(f.eventId);tell('$events',{type:'cancel',eventId:f.eventId})}
+        }else if(f.type==='emit'&&announced.test(f.event)&&Array.isArray(f.args)){
+          const [a,b]=f.args
+          if(f.event==='api-session/added')return put(a,true)
+          if(locate(f.args)!==d)return
+          if(f.event==='api-session/removed')return gone(a)
+          const s=d.sessions.get(a)
+          if(s&&f.event==='api-session/status')d.sessions.set(a,{...s,running:b})
+          if(s&&f.event==='api-session/activity')d.sessions.set(a,{...s,updatedAt:b})
+          emit(f.event,...f.args)
+        }
+      },withdraw)
+      watch('workspace/follow',f=>{
+        for(const out of follow(d,f,d))tell('workspace/follow',out)
+        parts.workspaces()
+      })
+      watch('session/control',f=>{
+        if(f.type==='projection'){
+          if(!claim(d,f.sessionId))return
+          const p=d.projections.get(f.sessionId)
+          d.projections.set(f.sessionId,{asOfSeq:f.seq,values:{...p?.values,...Object.fromEntries(f.changes.map(c=>[c.key,c.val]))}})
+          return tell('session/control',f)
+        }
+        if(f.type!=='baseline')return
+        const next=new Map(Object.entries(f.value.projections).filter(([id])=>claim(d,id)))
+        for(const [sessionId,p] of next)
+          if(JSON.stringify(p)!==JSON.stringify(d.projections.get(sessionId)))
+            tell('session/control',{type:'projection',sessionId,seq:p.asOfSeq,changes:Object.entries(p.values).map(([key,val])=>({key,val}))})
+        d.projections=next
+      })
+      watch('sessionStatus/follow',f=>{
+        for(const s of f.type==='baseline'?f.items:f.state?[f.state]:[])if(claim(d,s.sessionId)){d.reads.set(s.sessionId,s);tell('sessionStatus/follow',{type:'changed',state:s})}
+      })
+      d.introduce=()=>{
+        const ids=[...owner].filter(([id,o])=>o.d===d&&id.startsWith('session-')).map(([id])=>id)
+        if(ids.length)api('own',{to:d.id,sessions:ids}).catch(()=>{})
+      }
+      d.close=()=>{
+        life.abort(Error('DSLINK: device left'))
+        clearTimeout(timer);d.link.close();withdraw()
+        for(const id of d.sessions.keys())emit('api-session/removed',id)
+        for(const [id,o] of owner)if(o.d===d)owner.delete(id)
+        parts.list();parts.workspaces()
+      }
+      return d
+    }
+    const present=id=>!!status.get().hosts?.some(h=>h.id===id)
+    function publish(){
+      snapshot=[...known.values()].map(k=>({id:k.id,name:k.name,via:k.via,mode:k.mode,note:k.note,offline:k.mode==='native'?k.d.offline:!present(k.id)}))
+      for(const f of watchers)f()
+    }
+    function remove(k){
+      known.delete(k.id);clearTimeout(k.timer)
+      const d=k.d
+      k.d=undefined
+      if(d){d.close();redraw()}
+    }
+    // Same DSH on both sides: part of this page. Anything else: a window of its own.
+    function settle(k,p){
+      if(known.get(k.id)!==k)return
+      const own=status.get().dsh
+      if(p.problem){k.note=p.problem;k.timer=setTimeout(probe,5000,k)}
+      else if(p.dsh&&p.dsh===own&&!apart){
+        k.note=undefined
+        if(k.mode!=='native'){k.mode='native';k.d=device(k);note('native',k.name)}
+      }else{
+        k.mode='window'
+        k.note=apart?'刷新页面后并入上方的工作区':!own?'无法识别本机的 DSH 版本，在单独的窗口中打开':!p.dsh?'对方的 DSLINK 版本较旧，在单独的窗口中打开':'对方的 DSH 是 '+p.dsh+'，本机是 '+own+'，在单独的窗口中打开'
+        const d=k.d
+        k.d=undefined
+        if(d){d.close();redraw()}
+        k.timer=setTimeout(probe,again,k)
+      }
+      publish()
+    }
+    async function probe(k){
+      if(known.get(k.id)!==k)return
+      const p=await api('peer',{to:k.id}).catch(()=>({problem:'暂时无法连接'}))
+      // Until its first connection a device can be listed under its name instead of its key.
+      if(!p.problem&&p.id!==k.id){remove(k);return publish()}
+      settle(k,p)
+    }
+    let looked,remembered=store.get('dslink-screen')
+    const first=new Promise(ok=>{looked=ok})
+    // DSH reopens the last session as soon as it has a list. If that session lives elsewhere, its device
+    // gets a moment to answer first. Otherwise nothing waits.
+    const settled=remembered?Promise.race([sleep(wait),first.then(async()=>{
+      for(let i=0;i<wait/50&&present(remembered)&&known.get(remembered)?.mode==='checking';i++)await sleep(50)
+      await known.get(remembered)?.d?.ready
+    })]):Promise.resolve()
+    // When it starts, DSH goes to the workspace that was used last. That has to be one of this computer: a task
+    // typed there would otherwise run somewhere else. So other devices join after that choice, unless the user
+    // was looking at one of their sessions.
+    let started=!!remembered||!!connection.generation.getSnapshot()
+    const answered=new Set(),begin=()=>{if(!started){started=true;look()}},starting=setTimeout(begin,wait)
+    const answer=what=>{answered.add(what);if(answered.size===2)setTimeout(begin,50)}
+    function look(){
+      const s=status.get()
+      if(s.remote||s.hosts)looked()
+      if(!started||closed||!s.hosts||s.remote)return
+      let moved=false
+      for(const h of s.hosts){
+        let k=known.get(h.id)
+        if(!k){k={id:h.id,mode:'checking'};known.set(h.id,k);moved=true;probe(k)}
+        k.since=undefined
+        if(k.name!==h.name||k.via!==h.via){
+          k.name=h.name;k.via=h.via;moved=true
+          if(k.d&&k.d.name!==h.name){k.d.name=h.name;redraw()}
+        }
+      }
+      for(const k of [...known.values()])if(!present(k.id)){
+        k.since??=Date.now()
+        const removed=k.via==='lan'&&s.lan?.members&&!s.lan.members.some(m=>m.id===k.id)
+        // A session on screen stays readable while its device is away.
+        if(k.mode!=='native'||removed||Date.now()-k.since>leave&&current()!==k.d){remove(k);moved=true}
+      }
+      if(moved)publish()
+    }
+
+    // ---- streams of the page
+    const here=mux(()=>connection.openWebSocket('/api/remote.mux'),{seen:seen(undefined)})
+    const combine={
+      '$events'(f){
+        if(f.type==='emit'&&f.event==='api-session/added')claim(undefined,f.args[0].sessionId)
+        return [f]
+      },
+      'workspace/follow':f=>follow(mine,f),
+      'session/control'(f){
+        if(f.type!=='baseline')return [f]
+        Object.keys(f.value.projections).forEach(id=>claim(undefined,id))
+        return [{...f,value:{...f.value,projections:Object.assign({},...devices().map(d=>Object.fromEntries(d.projections)),f.value.projections)}}]
+      },
+      'sessionStatus/follow'(f){
+        if(f.type!=='baseline')return [f]
+        f.items.forEach(s=>claim(undefined,s.sessionId))
+        return [{...f,items:[...f.items,...devices().flatMap(d=>[...d.reads.values()])]}]
+      }
+    }
+    async function* merged(endpoint,payload,signal){
+      if(endpoint==='$events'){
+        // DSH starts a new round here after losing its host, and does not reuse the old connection.
+        if(begun){here.reset();for(const d of devices())d.introduce()}
+        begun=true
+      }
+      const q=queue(),stop=new AbortController()
+      ;(async()=>{
+        try{
+          let opened=false
+          for await(const f of here.open(endpoint,payload,AbortSignal.any([signal,stop.signal]))){
+            if(!opened&&endpoint==='workspace/follow')await settled
+            for(const x of combine[endpoint](f))q.push(x)
+            if(opened)continue
+            opened=true
+            listeners[endpoint].add(q)
+            if(endpoint==='workspace/follow')answer('workspaces')
+            if(endpoint==='$events')for(const {frame} of asked.values())q.push(frame)
+          }
+          q.end()
+        }catch(e){q.fail(e)}
+      })()
+      // A device that has just answered brings many frames at once. React gives up after 50 updates without a
+      // pause, and frames from the network always have one between them, so they are handed on in small groups.
+      let run=0
+      try{
+        for(;;){
+          run=q.waiting()?run+1:0
+          if(run&&run%10===0)await breathe()
+          const r=await q.next()
+          if(r.done)return
+          yield r.value
+        }
+      }finally{listeners[endpoint].delete(q);stop.abort(Error('DSLINK: stream closed'))}
+    }
+    function open(channel,endpoint,payload,signal,uplink){
+      reached.add(endpoint)
+      if(Object.hasOwn(listeners,endpoint)){note('merged',endpoint);return merged(endpoint,payload,signal)}
+      const d=locate(payload?.args)
+      note(d?.name||'local',endpoint,'stream')
+      return (d?.link||here).open(endpoint,payload,signal,uplink)
+    }
+
+    // ---- requests of the page
+    let subject=current
+    const refused=d=>({ok:false,error:{code:'gateway/bad-request',message:'文件在 '+d.name+' 上，不能用本机的应用打开',details:{}}})
+    async function search(channel,endpoint,payload,signal){
+      const far=devices().filter(d=>!d.offline)
+      const [own,...others]=await Promise.all([home.call(channel,endpoint,payload,signal),
+        ...far.map(d=>Promise.race([d.rpc.call(channel,endpoint,payload,signal),sleep(wait)]).catch(()=>{}))])
+      const good=[own,...others.map((r,i)=>r?.ok&&{...r,value:{...r.value,items:r.value.items.filter(x=>of(x.sessionId)===far[i])}})].filter(r=>r?.ok)
+      if(!good.length)return own
+      // Scores of different devices cannot be compared, so they take turns.
+      const items=[],longest=Math.max(...good.map(r=>r.value.items.length))
+      for(let i=0;i<longest;i++)for(const r of good)if(r.value.items[i])items.push(r.value.items[i])
+      return {ok:true,value:{items:items.slice(0,20),hasMore:items.length>20||good.some(r=>r.value.hasMore)}}
+    }
+    async function move(channel,endpoint,payload,signal){
+      const {workspaceId,beforeWorkspaceId}=payload.args.request,d=of(workspaceId),o=d||mine
+      const before=arranged().map(w=>w.workspaceId),next=before.filter(id=>id!==workspaceId)
+      const at=beforeWorkspaceId?next.indexOf(beforeWorkspaceId):-1
+      next.splice(at<0?next.length:at,0,workspaceId)
+      const inside=ids=>ids.filter(id=>of(id)===d),anchor=inside(next)[inside(next).indexOf(workspaceId)+1]
+      if(inside(before).join()!==inside(next).join()){
+        const r=await (d?.rpc||home).call(channel,endpoint,{args:{...payload.args,request:{workspaceId,...(anchor&&{beforeWorkspaceId:anchor})}}},signal)
+        if(!r.ok)return r
+        o.items=sorted(o.items,r.value.workspaceIds)
+      }
+      store.set('dslink-order',JSON.stringify(next.map(id=>of(id)?.id||'')))
+      tell('workspace/follow',whole('order'))
+      return {ok:true,value:{workspaceIds:arranged().map(w=>w.workspaceId)}}
+    }
+    async function call(channel,endpoint,payload,signal){
+      if(channel!=='/api')return home.call(channel,endpoint,payload,signal)
+      const args=payload?.args
+      if(endpoint==='$events/result'){
+        const x=asked.get(args.eventId)
+        if(!x)return home.call(channel,endpoint,payload,signal)
+        asked.delete(args.eventId)
+        note(x.d.name,endpoint)
+        // The page drops its whole connection when an answer cannot be delivered. An unanswered question simply
+        // comes back with the device.
+        try{const r=await x.d.rpc.call(channel,endpoint,{args:{...args,clientId:x.d.client}},signal);if(r.ok)return r}catch(e){signal?.throwIfAborted()}
+        return {ok:true,value:null}
+      }
+      // These name only a path. For a session elsewhere it is a path on the other device, and this computer may
+      // well have a different file there.
+      if(endpoint.startsWith('desktopFiles/')&&endpoint!=='desktopFiles/canOpen'){
+        const d=subject()
+        if(d){note('blocked',endpoint);if(endpoint==='desktopFiles/open')onBlocked(d);return refused(d)}
+      }
+      if(endpoint==='session/search')return search(channel,endpoint,payload,signal)
+      if(endpoint==='workspace/insertBefore')return move(channel,endpoint,payload,signal)
+      const open=catalogs.has(endpoint)&&settings(),d=catalogs.has(endpoint)?open?undefined:current():locate(args)
+      // Settings always describe this computer. The lists are read again once they are closed.
+      if(open&&current())recall()
+      note(d?.name||'local',endpoint)
+      if(d&&endpoint==='workspace/rename'&&typeof args.request?.title==='string'){
+        const title=args.request.title.replace(/（离线）$/,'')
+        payload={args:{...args,request:{...args.request,title:title.endsWith(d.suffix())?title.slice(0,-d.suffix().length):title}}}
+      }
+      const r=await (d?.rpc||home).call(channel,endpoint,payload,signal)
+      if(!r.ok||!r.value||typeof r.value!=='object')return r
+      if(endpoint==='session/list'&&!d){
+        r.value.items.forEach(s=>claim(undefined,s.sessionId))
+        await settled
+        answer('sessions')
+        for(const x of devices())x.refresh().catch(()=>{})
+        return {ok:true,value:{...r.value,items:[...r.value.items,...devices().flatMap(x=>[...x.sessions.values()])]}}
+      }
+      if(/^session\/(?:create|fork)$/.test(endpoint)){claim(d,r.value.sessionId);if(d)await introduce()}
+      if(endpoint.startsWith('workspace/')){
+        const v={...r.value},o=d||mine
+        if(v.workspace){claim(d,v.workspace.workspaceId);if(d)v.workspace=d.view(v.workspace)}
+        if(v.archivedSessionIds){o.archived=v.archivedSessionIds;v.archivedSessionIds=base().archivedSessionIds}
+        if(v.pinnedSessionIds){o.pinned=v.pinnedSessionIds;v.pinnedSessionIds=base().pinnedSessionIds}
+        return {ok:true,value:v}
+      }
+      return r
+    }
+    // The page keeps one model list, one permission list and one preset list. Ask again when the screen moves
+    // to another device.
+    function reread(){
+      emit('llm/models-updated','dslink')
+      emit('permission-presets/catalog-changed')
+      emit('settings/document-updated','agent-preset-registry',0)
+    }
+    let recalling
+    function recall(){recalling??=setInterval(()=>{if(!settings()){clearInterval(recalling);recalling=undefined;reread()}},300)}
+    function moved(){
+      const d=current()
+      if(d===shown)return
+      shown=d
+      if(d)store.set('dslink-screen',d.id);else store.delete('dslink-screen')
+      reread()
+      publish()
+    }
+
+    // Stays for the life of the page: DSH may never have started streams of its own. Without devices it
+    // changes nothing.
+    connection.rpc={call,open,dslink:{home,reset:()=>here.reset()}}
+    // Streams that were open before, such as when DSLINK is enabled on a running page, are opened again. This is
+    // tried once. If it does not help, the devices open in a window of their own until the page is reloaded.
+    let check,tried=false
+    function catchUp(){
+      clearTimeout(check)
+      if(connection.generation.getSnapshot()&&!apart)check=setTimeout(()=>{
+        if(closed||['$events','workspace/follow','session/control'].every(x=>reached.has(x)))return
+        if(tried){
+          apart=true
+          for(const k of known.values())if(k.mode==='native')settle(k,{})
+          return
+        }
+        tried=true;note('reopen')
+        if(before)before.reset();else restart()
+        check=setTimeout(catchUp,3000)
+      },1500)
+    }
+    const unwatch=connection.generation.subscribe(catchUp)
+    catchUp()
+    const unsubscribe=status.subscribe(look)
+    look()
+    return {
+      trace,current,moved,of,
+      subscribe(f){watchers.add(f);return ()=>watchers.delete(f)},
+      list:()=>snapshot,
+      about(find){subject=find},
+      // Opens a directory of another device as a workspace. Returns its id.
+      async add(id,path){
+        const d=known.get(id)?.d
+        const r=await d.rpc.call('/api','workspace/create',{args:{request:{path}}})
+        if(!r.ok)throw Error(r.error.message)
+        for(const out of follow(d,{type:'upsert',workspace:r.value.workspace},d))tell('workspace/follow',out)
+        return r.value.workspace.workspaceId
+      },
+      close(){
+        closed=true
+        unsubscribe();clearInterval(recalling)
+        for(const k of [...known.values()])remove(k)
+        unwatch();clearTimeout(check);clearTimeout(starting)
+        publish()
+      }
+    }
+  }
+  // Puts the data layer to work in this page.
+  function nativeSessions(ctx){
+    const {installConnection}=require('@deepseek-ai/dsh-client-connection/client')
+    let native,list,screen,menu
+    const memory={get(k){try{return localStorage.getItem(k)||undefined}catch{}},set(k,v){try{localStorage.setItem(k,v)}catch{}},delete(k){try{localStorage.removeItem(k)}catch{}}}
+    const elsewhere=d=>ctx.get('contextMenus')?.notify('它在 '+d.name+' 上，不能用本机的应用打开')
+    native=createNative({connection:ctx.get('connection'),api,status,store:memory,onBlocked:elsewhere,restart:()=>ctx.get('remote')?.streams?.reconnect?.(),
+      settings:()=>!!document.querySelector('[data-shortcut-modal="settings"]'),
+      screen(){
+        const now=ctx.get('sessions')?.list.getSnapshot()
+        if(now!==list){list=now;screen=Object.values(now?.byId||{}).find(s=>s.retainedBy?.mainView>0)?.id}
+        return screen
+      },
+      // DSH's own request code with another address, so its binary answers work too.
+      rpcFor(id){
+        let rpc
+        installConnection({provide(_,handle){rpc=handle.rpc}},{interactions:'none',transport:{
+          fetch:(route,init)=>fetch('api/dsh-link-rpc?to='+id+'&endpoint='+encodeURIComponent(String(route).replace(/^api\//,'')),init)}})
+        return rpc
+      }})
+    window.__dslink=native
+    ctx.effect(()=>()=>{native.close();delete window.__dslink;document.documentElement.removeAttribute('data-dslink-far')},'DSLINK: native sessions')
+    ctx.inject(['sessions'],c=>c.effect(()=>c.sessions.list.subscribe(()=>queueMicrotask(()=>{
+      native.moved()
+      document.documentElement.toggleAttribute('data-dslink-far',!!native.current())
+    })),'DSLINK: follow the screen'))
+    // A menu may be about another session than the one on screen. Its action runs just after it closes.
+    ctx.inject(['contextMenus'],c=>c.effect(()=>c.contextMenus.active.subscribe(()=>{
+      const target=c.contextMenus.active.getSnapshot()
+      if(target)menu={id:target.value?.sessionId||target.value?.workspaceId,until:Infinity}
+      else if(menu)menu.until=Date.now()+1500
+    }),'DSLINK: menu target'))
+    const subject=()=>menu?.id&&Date.now()<menu.until?native.of(menu.id):native.current()
+    native.about(subject)
+    // A few things do not pass DSH's request channel and name only a path: images in a conversation, and
+    // opening a folder with an app of this computer.
+    ctx.effect(()=>{
+      const base=new URL(document.baseURI),raw=window.fetch
+      const parse=x=>{try{const u=new URL(x,base);if(u.protocol===base.protocol&&u.host===base.host)return u}catch{}}
+      function file(u){
+        const d=u?.pathname.endsWith('/api/file')&&!u.searchParams.has('dslink')&&native.current()
+        return d?u.href+'&dslink='+d.id:undefined
+      }
+      function patched(input,init){
+        const plain=!(input instanceof Request),u=parse(plain?input:input.url)
+        if(u?.pathname.endsWith('/open-in-app/open')){
+          const d=subject()
+          if(d){elsewhere(d);return Promise.resolve(new Response(null,{status:409}))}
+        }
+        const to=file(u)
+        return raw.call(window,to?plain?to:new Request(to,input):input,init)
+      }
+      window.fetch=patched
+      const fix=img=>{const to=file(parse(img.src));if(to)img.src=to}
+      const watch=new MutationObserver(changes=>{
+        for(const m of changes)
+          if(m.type==='attributes'){if(m.target.tagName==='IMG')fix(m.target)}
+          else for(const n of m.addedNodes)if(n.nodeType===1){if(n.tagName==='IMG')fix(n);n.querySelectorAll('img[src*="api/file?"]').forEach(fix)}
+      })
+      watch.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['src']})
+      return ()=>{watch.disconnect();if(window.fetch===patched)window.fetch=raw}
+    },'DSLINK: files of other devices')
+    return native
+  }
+  // This file has to be in place before DSH opens its streams, so the interface follows in a second one.
+  return {inject:['connection'],createNative,async apply(ctx){
+    const parent=window.parent!==window&&sessionStorage.getItem('dsh-link-parent')
+    let native
+    if(!parent)try{native=nativeSessions(ctx)}
+    catch(e){console.error('[dslink] sessions of other devices open in a window of their own:',e)}
+    const {show}=await require.async('./client.ui.js')
+    show(ctx,{parent,native,status,api})
   }}
 }})

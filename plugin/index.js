@@ -9,7 +9,9 @@ import {cloud} from './cloud.js'
 import {createLan} from './lan.js'
 import {createLink} from './link.js'
 import {loadIdentity} from './identity.js'
+import {createNative,dshVersion} from './native.js'
 export const name='dslink'
+const versions={dsh:dshVersion(),dslink:JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')).version}
 export const inject=['connection','connection.authentication','webServer','workspaceRegistry','sessionController']
 export function apply(ctx){
   const configFile=process.env.DSH_LINK_CONFIG || join(homedir(),'.dsh-link','config.json')
@@ -45,6 +47,8 @@ export function apply(ctx){
   },'DSLINK: reload device permissions')
   ctx.effect(()=>()=>{disposed=true;link?.close();for(const id of peers.keys())leave(id)},'DSLINK: connections')
   ctx.effect(()=>ctx.connection.fetch.register(uploadRoute(ctx,()=>link)),'DSLINK: upload to workspace')
+  const native=createNative({connector:to=>link?link.connector(to):()=>(_,done)=>{done(Error('offline'))}})
+  native.mount(ctx)
   ctx.connection.authentication.register({
     authenticate({headers}) {
       const id=headers instanceof Headers?headers.get('x-dsh-link'):headers['x-dsh-link']
@@ -54,7 +58,7 @@ export function apply(ctx){
       return peers.get(source)
     }
   })
-  const status=()=>({...link.status(),problem,lan:lan?lan.status():{error:lanProblem}})
+  const status=()=>({...link.status(),...versions,problem,lan:lan?lan.status():{error:lanProblem}})
   const actions={
     'lan-serve':({on})=>lan.serve(on===true),
     'lan-find':()=>lan.find(),
@@ -79,7 +83,7 @@ export function apply(ctx){
       try {
         const body=await req.json(),{op,to,parent,address}=body
         if(req.headers.has('x-dsh-link')){
-          if(op!=='catalog')return Response.json({remote:true})
+          if(op!=='catalog')return Response.json({remote:true,...op==='about'&&versions})
           const {items}=await ctx.sessionController.list({},req.signal)
           const registry=ctx.workspaceRegistry
           return Response.json({workspaces:catalogRows(registry.list(),registry.archivedSessionIds,items)})
@@ -102,6 +106,10 @@ export function apply(ctx){
         if(op==='catalog')
           try{return Response.json({workspaces:await link.catalog(to)})}
           catch(e){return Response.json({problem:e.code&&/[\u4e00-\u9fff]/.test(e.message)?e.message:'读取失败，请检查插件版本'})}
+        if(op==='peer')
+          try{return Response.json(await link.about(to))}
+          catch(e){return Response.json({problem:e.code&&/[\u4e00-\u9fff]/.test(e.message)?e.message:'暂时无法连接'})}
+        if(op==='own'){native.own(to,body.sessions);return Response.json({})}
         if(op==='embed'){
           const local='http://127.0.0.1:'+ctx.webServer.port
           if(parent!==local && parent!=='http://localhost:'+ctx.webServer.port && parent!=='dsh-app://app')return new Response(null,{status:403})

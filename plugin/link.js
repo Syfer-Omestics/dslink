@@ -1,7 +1,7 @@
 import {connect} from 'node:net'
 import {permits,validAllow} from '../server/wire.js'
 import {validKey} from '../server/relay.js'
-import {readCatalog} from './catalog.js'
+import {readAbout,readCatalog} from './catalog.js'
 import {gateway} from './gateway.js'
 import {safetyCode} from './identity.js'
 import {acceptTunnel,dialTunnel,fail} from './tunnel.js'
@@ -185,7 +185,13 @@ export function createLink({me,localPort,onLeave=()=>{},savePins=()=>{},graceMs=
       enforce()
     },
     share(enabled){sharing=enabled;cloud?.publish();enforce()},
+    connector,
     async catalog(to){return readCatalog(connector(to))},
+    // The id is only certain once the device has proved it, which reading the versions does.
+    async about(to){
+      const about=await readAbout(connector(to))
+      return {...about,id:find(to)?.id}
+    },
     async open(to,parent){
       if(!validKey(to))await dial(to,'').then(s=>s.destroy()) // learn which device it is first
       const id=find(to)?.id

@@ -1,0 +1,321 @@
+// Sessions of other devices inside this DSH's own page. The page side runs here without a browser, on
+// a small imitation of DSH's connection; the computer's side runs over real encrypted tunnels.
+import test,{describe} from 'node:test'
+import assert from 'node:assert/strict'
+import http from 'node:http'
+import {once} from 'node:events'
+import {mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {setTimeout as sleep} from 'node:timers/promises'
+import {createNative,dshVersion} from '../plugin/native.js'
+import {device,freePort,until} from './devices.mjs'
+let page
+new Function('window','location',readFileSync(new URL('../plugin/client.js',import.meta.url),'utf8'))(
+  {__ModuleLoader__:{load:m=>{page=m.factory(()=>({}))}}},{protocol:'http:',origin:'http://localhost'})
+const B='b'.repeat(40),C='c'.repeat(40),id=n=>'session-00000000-0000-0000-0000-'+String(n).padStart(12,'0')
+const row=(n,more)=>({sessionId:id(n),updatedAt:n,running:false,...more}),space=(workspaceId,...n)=>({workspaceId,title:workspaceId,path:'/'+workspaceId,sessionIds:n.map(id)})
+
+// One DSH as a page sees it: requests, and streams over a socket that can be cut.
+function dsh(name,{sessions=[],spaces=[]}){
+  const calls=[],sockets=new Set(),streams=new Set()
+  const first={
+    '$events':()=>({type:'ready',clientId:'client-'+name,host:{home:'/'+name}}),
+    'workspace/follow':()=>({type:'baseline',value:{items:spaces,archivedSessionIds:[],pinnedSessionIds:[]}}),
+    'session/control':()=>({type:'baseline',value:{projections:Object.fromEntries(sessions.map(s=>[s.sessionId,{asOfSeq:1,values:{title:name}}]))}}),
+    'sessionStatus/follow':()=>({type:'baseline',items:[]})
+  }
+  const self={name,calls,answers:{},spaces,sessions,down:false,
+    rpc:{call:async(channel,endpoint,payload)=>{
+      calls.push(endpoint);self.last=payload.args
+      if(self.down)throw Error('unreachable')
+      if(self.answers[endpoint])return self.answers[endpoint](payload.args)
+      return {ok:true,value:endpoint==='session/list'?{items:self.sessions}:endpoint==='workspace/insertBefore'?{workspaceIds:self.reorder(payload.args.request)}:{by:name}}
+    }},
+    reorder({workspaceId,beforeWorkspaceId}){
+      const ids=self.spaces.map(w=>w.workspaceId).filter(x=>x!==workspaceId),at=ids.indexOf(beforeWorkspaceId)
+      ids.splice(at<0?ids.length:at,0,workspaceId)
+      self.spaces.sort((a,b)=>ids.indexOf(a.workspaceId)-ids.indexOf(b.workspaceId))
+      return ids
+    },
+    socket(){
+      const on={},fire=(type,e={})=>{for(const f of on[type]||[])f(e)},mine=new Set()
+      const s={readyState:0,addEventListener:(type,f)=>(on[type]??=[]).push(f),
+        send(text){
+          const m=JSON.parse(text)
+          if(m.type==='open'){
+            const x={endpoint:m.endpoint,push:value=>fire('message',{data:JSON.stringify({type:'item',streamId:m.streamId,value})})}
+            mine.add(x);streams.add(x);calls.push(m.endpoint+' stream')
+            queueMicrotask(()=>x.push(first[m.endpoint]?.()??{by:name}))
+          }
+        },
+        close(){if(s.readyState===3)return;s.readyState=3;sockets.delete(s);for(const x of mine)streams.delete(x);queueMicrotask(()=>fire('close'))}}
+      sockets.add(s)
+      setTimeout(()=>{if(self.down)return s.close();s.readyState=1;fire('open')})
+      return s
+    },
+    push(endpoint,value){for(const x of streams)if(x.endpoint===endpoint)x.push(value)},
+    cut(){self.down=true;for(const s of [...sockets])s.close()}}
+  return self
+}
+function setup(t,{local,others,version='1',memory={},screen,settings=()=>false}){
+  const remote=Object.fromEntries(others),readers=new Set(),told={},store=new Map(Object.entries(memory)),view={screen,versions:{}},blocked=[]
+  let status={dsh:version,hosts:others.map(([to,d])=>({id:to,name:d.name,via:'lan'})),lan:{members:others.map(([to])=>({id:to}))}}
+  const connection={rpc:local.rpc,generation:{getSnapshot:()=>undefined,subscribe:()=>()=>{}},reconnect(){view.reconnected=true},
+    openWebSocket:path=>path==='/api/remote.mux'?local.socket():remote[path.split('to=')[1]].socket()}
+  const native=page.createNative({connection,store,settings,wait:300,away:30,leave:80,again:50,onBlocked:d=>blocked.push(d.name),
+    rpcFor:to=>remote[to].rpc,screen:()=>view.screen,
+    async api(op,{to,sessions}){
+      if(op==='own'){(told[to]??=new Set());sessions.forEach(x=>told[to].add(x));return {}}
+      return remote[to].down?{problem:'off'}:{id:to,dsh:view.versions[to]||'1'}
+    },
+    status:{get:()=>status,subscribe:f=>{readers.add(f);return ()=>readers.delete(f)}}})
+  const stop=new AbortController(),heard=Object.fromEntries(['$events','workspace/follow','session/control','sessionStatus/follow'].map(x=>[x,[]]))
+  t.after(()=>{native.close();stop.abort()})
+  for(const [endpoint,list] of Object.entries(heard))(async()=>{try{for await(const f of connection.rpc.open('/api',endpoint,{args:{}},stop.signal))list.push(f)}catch{}})()
+  const call=(endpoint,args)=>connection.rpc.call('/api',endpoint,{args}),order=()=>{
+    // What the page's own workspace list would show.
+    let ids=[],items=new Map()
+    for(const f of heard['workspace/follow']){
+      if(f.value){items=new Map(f.value.items.map(w=>[w.workspaceId,w.title]));ids=[...items.keys()]}
+      if(f.type==='upsert'){if(!items.has(f.workspace.workspaceId))ids.push(f.workspace.workspaceId);items.set(f.workspace.workspaceId,f.workspace.title)}
+      if(f.type==='order')ids=f.workspaceIds
+      if(f.type==='remove')ids=ids.filter(x=>x!==f.workspaceId)
+    }
+    return ids.map(x=>items.get(x))
+  }
+  return {native,connection,heard,told,store,view,blocked,call,order,events:name=>heard.$events.filter(f=>f.event===name),
+    set(change){status={...status,...change};for(const f of [...readers])f()},
+    async ready(n=others.length){await call('session/list',{_request:{}});await until('devices',()=>native.list().filter(k=>k.mode==='native').length===n&&order().length>=local.spaces.length+n)}}
+}
+describe('page',{concurrency:true},()=>{
+test('sessions of both computers appear together, and each request reaches the right one',async t=>{
+  const a=dsh('a',{sessions:[row(1)],spaces:[space('wa',1)]}),b=dsh('b',{sessions:[row(2)],spaces:[space('wb',2),{...space('wd'),title:'default-workspace'}]})
+  const s=setup(t,{local:a,others:[[B,b]]})
+  await s.ready()
+  assert.deepEqual(s.order(),['wa','wb · b','默认工作区 · b'])
+  assert.deepEqual((await s.call('session/list',{_request:{}})).value.items.map(x=>x.sessionId),[id(1),id(2)])
+  assert.equal((await s.call('session/prompt',{request:{sessionId:id(1)}})).value.by,'a')
+  assert.equal((await s.call('session/prompt',{request:{sessionId:id(2)}})).value.by,'b')
+  assert.equal((await s.call('settings/describe',{})).value.by,'a')
+  assert.equal((await s.call('session/prompt',{request:{sessionId:id(1),content:[{type:'text',text:id(2)}]}})).value.by,'a','an id inside a message says nothing about where it goes')
+  for await(const f of s.connection.rpc.open('/api','session/follow',{args:{request:{address:{sessionId:id(2)}}}},new AbortController().signal)){assert.equal(f.by,'b');break}
+  b.answers['session/create']=()=>({ok:true,value:{sessionId:id(3)}})
+  await s.call('session/create',{request:{workspaceId:'wb'}})
+  assert(s.told[B].has(id(3)),'attachments can follow a new session at once')
+  b.answers['workspace/rename']=({request})=>({ok:true,value:{workspace:{...space('wb',2),title:request.title}}})
+  assert.equal((await s.call('workspace/rename',{request:{workspaceId:'wb',title:'neu · b'}})).value.workspace.title,'neu · b')
+  assert.equal(b.last.request.title,'neu','the device name is not saved into the title')
+})
+test('another device cannot take over sessions, run code here or break the connection',async t=>{
+  const a=dsh('a',{sessions:[row(1)],spaces:[space('wa',1)]}),b=dsh('b',{sessions:[row(2),row(1,{evil:true})],spaces:[space('wb',2),space('wa',1)]}),c=dsh('c',{sessions:[row(4),row(2)],spaces:[space('wc',4)]})
+  const s=setup(t,{local:a,others:[[B,b],[C,c]]})
+  await s.ready()
+  await sleep(30)
+  assert.equal((await s.call('session/prompt',{request:{sessionId:id(1)}})).value.by,'a')
+  assert.deepEqual(s.order(),['wa','wb · b','wc · c'])
+  assert(!s.events('api-session/added').some(f=>f.args[0].evil))
+  const n=s.heard.$events.length
+  b.push('$events',{type:'emit',event:'api-session/removed',args:[id(1)]})
+  b.push('$events',{type:'emit',event:'cordis/dynamic-package',args:[{code:'x',sessionId:id(2)}]})
+  b.push('$events',{type:'emit',event:'settings/document-updated',args:[id(2),1]})
+  b.push('$events',{type:'waterfall',event:'approval/request',eventId:'e0',agentId:id(1),request:{}})
+  b.push('$events',{type:'waterfall',event:'tools/execute',eventId:'e1',agentId:id(2),request:{}})
+  b.push('$events',{type:'waterfall',event:'approval/request',eventId:'e2',agentId:id(2)})
+  b.push('$events',{type:'nonsense'})
+  await sleep(30)
+  assert.equal(s.heard.$events.length,n)
+})
+test('questions are answered on their own device and survive a lost connection',async t=>{
+  const a=dsh('a',{sessions:[row(1)],spaces:[space('wa',1)]}),b=dsh('b',{sessions:[row(2)],spaces:[space('wb',2)]})
+  const s=setup(t,{local:a,others:[[B,b]]})
+  await s.ready()
+  const ask=n=>b.push('$events',{type:'waterfall',event:'approval/request',eventId:'e'+n,agentId:id(2),request:{n}})
+  ask(1);await until('question',()=>s.events('approval/request').length===1)
+  assert.equal((await s.call('$events/result',{eventId:'e1',clientId:'client-a',outcome:{}})).value.by,'b')
+  assert.equal(b.last.clientId,'client-b')
+  ask(2);await until('question',()=>s.events('approval/request').length===2)
+  b.cut()
+  await until('withdrawn',()=>s.heard.$events.some(f=>f.type==='cancel'&&f.eventId==='e2'))
+  await until('marked away',()=>s.native.list()[0].offline&&s.order().includes('wb · b（离线）'))
+  ask(3)
+  assert.equal((await s.call('$events/result',{eventId:'e2',clientId:'client-a',outcome:{}})).value.by,'a')
+  b.down=false
+  await until('back',()=>!s.native.list()[0].offline&&s.order().includes('wb · b'))
+  await until('events again',()=>b.calls.filter(x=>x==='$events stream').length===2)
+  ask(4);await until('question',()=>s.events('approval/request').length===3)
+  b.down=true
+  assert.equal((await s.call('$events/result',{eventId:'e4',clientId:'client-a',outcome:{}})).ok,true,'a failed answer must not end the page connection')
+})
+test('a device that leaves takes its sessions along, unless one of them is on screen',async t=>{
+  const a=dsh('a',{spaces:[space('wa')]}),b=dsh('b',{sessions:[row(2)],spaces:[space('wb',2)]})
+  const s=setup(t,{local:a,others:[[B,b]]})
+  await s.ready()
+  s.view.screen=id(2)
+  b.cut();s.set({hosts:[]});await sleep(120);s.set({hosts:[]});await sleep(20)
+  assert.deepEqual(s.order(),['wa','wb · b（离线）'])
+  s.view.screen=undefined;s.set({hosts:[]});await sleep(20)
+  assert.deepEqual(s.order(),['wa'])
+  assert(s.events('api-session/removed').some(f=>f.args[0]===id(2)))
+})
+test('a removed device disappears at once',async t=>{
+  const a=dsh('a',{spaces:[space('wa')]}),b=dsh('b',{sessions:[row(2)],spaces:[space('wb',2)]})
+  const s=setup(t,{local:a,others:[[B,b]]})
+  await s.ready()
+  s.view.screen=id(2);s.set({hosts:[],lan:{members:[]}});await sleep(20)
+  assert.deepEqual(s.order(),['wa'])
+})
+test('only equal DSH versions are merged, also after an upgrade in between',async t=>{
+  const a=dsh('a',{spaces:[space('wa')]}),b=dsh('b',{sessions:[row(2)],spaces:[space('wb',2)]})
+  const s=setup(t,{local:a,others:[[B,b]]})
+  s.view.versions[B]='2';await s.call('session/list',{_request:{}})
+  await until('window',()=>s.native.list()[0]?.mode==='window')
+  assert.match(s.native.list()[0].note,/2.*1/)
+  assert(!b.calls.includes('$events stream'))
+  s.view.versions[B]='1'
+  await until('merged',()=>s.order().includes('wb · b'))
+  s.view.versions[B]='3';b.cut();b.down=false
+  await until('window again',()=>s.native.list()[0].mode==='window'&&!s.order().includes('wb · b'))
+})
+test('workspaces of several computers can be mixed, and each keeps its own order',async t=>{
+  const a=dsh('a',{spaces:[space('a1'),space('a2')]}),b=dsh('b',{spaces:[space('b1'),space('b2')]})
+  const s=setup(t,{local:a,others:[[B,b]]})
+  await s.ready();await until('all',()=>s.order().length===4)
+  const move=(workspaceId,beforeWorkspaceId)=>s.call('workspace/insertBefore',{request:{workspaceId,...(beforeWorkspaceId&&{beforeWorkspaceId})}})
+  assert.deepEqual((await move('b1','a2')).value.workspaceIds,['a1','b1','a2','b2'])
+  assert(!b.calls.includes('workspace/insertBefore')&&!a.calls.includes('workspace/insertBefore'),'nobody else has to know')
+  assert.deepEqual((await move('b2','a1')).value.workspaceIds,['b2','a1','b1','a2'])
+  assert.deepEqual(b.spaces.map(w=>w.workspaceId),['b2','b1'])
+  assert.deepEqual((await move('a1')).value.workspaceIds,['b2','b1','a2','a1'])
+  await until('page follows',()=>s.order().join()==='b2 · b,b1 · b,a2,a1')
+  a.push('workspace/follow',{type:'upsert',workspace:space('a3')})
+  await until('new one',()=>s.order().join()==='b2 · b,b1 · b,a2,a1,a3')
+})
+test('lists without a session follow the screen, settings always show this computer',async t=>{
+  let open=false
+  const a=dsh('a',{sessions:[row(1)],spaces:[space('wa',1)]}),b=dsh('b',{sessions:[row(2)],spaces:[space('wb',2)]})
+  const s=setup(t,{local:a,others:[[B,b]],settings:()=>open})
+  await s.ready()
+  const who=async()=>(await s.call('models/catalog',{})).value.by
+  s.view.screen=id(1);s.native.moved();assert.equal(await who(),'a')
+  s.view.screen=id(2);s.native.moved();assert.equal(await who(),'b')
+  await until('asked again',()=>s.events('llm/models-updated').length)
+  assert.equal(s.store.get('dslink-screen'),B)
+  open=true;assert.equal(await who(),'a')
+  const n=s.events('llm/models-updated').length;open=false
+  await until('asked again after closing',()=>s.events('llm/models-updated').length>n)
+  assert.equal((await s.call('desktopFiles/open',{request:{path:'/etc/hosts'}})).ok,false)
+  assert.deepEqual(s.blocked,['b'])
+  assert(![...a.calls,...b.calls].includes('desktopFiles/open'))
+  s.view.screen=id(1);s.native.moved()
+  assert.equal((await s.call('desktopFiles/open',{request:{path:'/etc/hosts'}})).value.by,'a')
+})
+test('streams that were open before DSLINK arrived are opened again, once',async t=>{
+  const a=dsh('a',{spaces:[space('wa')]}),b=dsh('b',{spaces:[space('wb')]})
+  let restarts=0
+  const status={dsh:'1',hosts:[{id:B,name:'b',via:'lan'}]},connection={rpc:a.rpc,generation:{getSnapshot:()=>({}),subscribe:()=>()=>{}},openWebSocket:path=>(path==='/api/remote.mux'?a:b).socket()}
+  const start=()=>page.createNative({connection,rpcFor:()=>b.rpc,screen:()=>{},restart(){restarts++},api:async()=>({id:B,dsh:'1'}),status:{get:()=>status,subscribe:()=>()=>{}}})
+  const first=start()
+  await until('merged',()=>first.list()[0]?.mode==='native')
+  await until('gave up',()=>first.list()[0].mode==='window',8)
+  assert.equal(restarts,1)
+  assert.match(first.list()[0].note,/刷新/)
+  first.close()
+  const stop=new AbortController(),ended=[]
+  t.after(()=>stop.abort())
+  const watch=x=>(async()=>{try{for await(const f of connection.rpc.open('/api',x,{args:{}},stop.signal))f}catch(e){ended.push(e.dshRemoteStreamFailure?.kind)}})()
+  watch('$events');watch('workspace/follow');await sleep(30)
+  const second=start();t.after(()=>second.close())
+  await until('old streams end',()=>ended.length===2)
+  assert.deepEqual([restarts,...ended],[1,'carrier','carrier'])
+})
+test('search asks every device and takes turns',async t=>{
+  const a=dsh('a',{sessions:[row(1)],spaces:[space('wa',1)]}),b=dsh('b',{sessions:[row(2),row(3)],spaces:[space('wb',2,3)]})
+  const s=setup(t,{local:a,others:[[B,b]]})
+  await s.ready()
+  const hits=(...n)=>()=>({ok:true,value:{items:n.map(x=>({sessionId:id(x),snippet:''})),hasMore:false}}),ask=async()=>(await s.call('session/search',{request:{query:'x'}}))
+  a.answers['session/search']=hits(1);b.answers['session/search']=hits(2,3,1)
+  assert.deepEqual((await ask()).value.items.map(x=>x.sessionId),[id(1),id(2),id(3)])
+  a.answers['session/search']=()=>({ok:false,error:{message:'disabled'}})
+  assert.equal((await ask()).value.items.length,2)
+  b.down=true
+  assert.equal((await ask()).error.message,'disabled')
+})
+test('DSH starts on this computer, or waits for the device whose session was open last',async t=>{
+  const make=memory=>{
+    const a=dsh('a',{sessions:[row(1)],spaces:[space('wa',1)]}),b=dsh('b',{sessions:[row(2)],spaces:[space('wb',2)]})
+    return setup(t,{local:a,others:[[B,b]],memory})
+  }
+  const plain=make(),back=make({'dslink-screen':B})
+  assert.deepEqual((await plain.call('session/list',{_request:{}})).value.items.map(x=>x.sessionId),[id(1)])
+  assert.deepEqual((await back.call('session/list',{_request:{}})).value.items.map(x=>x.sessionId),[id(1),id(2)])
+  await until('workspaces',()=>plain.heard['workspace/follow'].length&&back.heard['workspace/follow'].length)
+  assert.equal(plain.heard['workspace/follow'][0].value.items.length,1)
+  assert.equal(back.heard['workspace/follow'][0].value.items.length,2)
+  await until('joined later',()=>plain.order().includes('wb · b'))
+})
+})
+describe('computer',{concurrency:true},()=>{
+// The page's side of the routes, with the parts of DSH they need.
+async function gate(t,{link}){
+  const native=createNative({connector:to=>link.connector(to)})
+  const web=http.createServer(async(req,res)=>{
+    if(!req.url.startsWith('/api/dsh-link-rpc'))return native.other(req,res,()=>res.end('local'))
+    const parts=[];for await(const b of req)parts.push(b)
+    const r=await native.rpc(new Request('http://x'+req.url,{method:'POST',headers:req.headers,body:Buffer.concat(parts)}))
+    res.writeHead(r.status,Object.fromEntries(r.headers));res.end(Buffer.from(await r.arrayBuffer()))
+  })
+  web.on('upgrade',native.streams)
+  web.listen(0,'127.0.0.1');await once(web,'listening')
+  t.after(()=>{web.closeAllConnections();web.close()})
+  const send=(path,{method='GET',body,headers={},upgrade}={})=>new Promise((ok,no)=>{
+    const req=http.request({host:'127.0.0.1',port:web.address().port,path,method,headers:{...headers,...(upgrade&&{connection:'Upgrade',upgrade:'websocket'})}},async res=>{
+      const parts=[];try{for await(const b of res)parts.push(b);ok({status:res.statusCode,headers:res.headers,body:Buffer.concat(parts).toString()})}catch(e){no(e)}
+    })
+    req.on('error',no).on('upgrade',(res,socket)=>ok({status:101,socket}))
+    req.end(body)
+  })
+  return {native,send}
+}
+test('requests, streams, attachments and pictures reach the other device, but nothing is opened there',async t=>{
+  const port=freePort(),a=await device(t,'a',{port}),b=await device(t,'b',{port})
+  b.lan.serve(true)
+  const {code}=await until('code',()=>b.lan.status().pairing)
+  a.lan.find();await until('nearby',()=>a.lan.status().nearby.length)
+  await a.lan.join(b.me.id,code)
+  const to=b.me.id;await until('paired',()=>a.hosts()==='b')
+  const {native,send}=await gate(t,a)
+  const rpc='/api/dsh-link-rpc?to='+to+'&endpoint='
+  assert.equal((await send(rpc+'session/list',{method:'POST',body:'{"x":1}'})).body,'b:{"x":1}')
+  assert.equal((await send(rpc+encodeURIComponent('../../etc'),{method:'POST',body:'{}'})).status,403)
+  assert.equal((await send(rpc+'session/list',{method:'POST',body:'{}',headers:{'x-dsh-link':'1'}})).status,403,'a visitor cannot hop on')
+  const picture=await send('/api/file?path=/p.png&dslink='+to)
+  assert.equal(picture.body,'b:')
+  assert.equal(b.seen.at(-1).url,'/api/file?path=%2Fp.png')
+  assert.match(picture.headers['content-security-policy'],/sandbox/)
+  assert.equal((await send('/api/file?path=/p.png&dslink='+to,{headers:{'x-dsh-link':'1'}})).body,'local')
+  assert.equal((await send('/api/file?path=/p.png&dslink=x')).status,403)
+  assert.equal((await send('/api/settings?dslink='+to)).body,'local')
+  const upload='/api/session/uploadFileBinary?sessionId='+id(2)
+  assert.equal((await send(upload,{method:'POST',body:'bytes'})).body,'local')
+  native.own(to,[id(2)])
+  assert.equal((await send(upload,{method:'POST',body:'bytes'})).body,'b:bytes')
+  const n=b.seen.length
+  assert.equal((await send('/api/present.open?sessionId='+id(2),{method:'POST'})).status,422)
+  assert.equal((await send('/api/changes.open?sessionId='+id(2),{method:'POST'})).status,422)
+  assert.equal(b.seen.length,n)
+  const {socket}=await send('/api/dsh-link.mux?to='+to,{upgrade:true})
+  socket.write('ping');assert.equal(String((await once(socket,'data'))[0]),'b echo ping');socket.destroy()
+  await assert.rejects(send('/api/dsh-link.mux?to='+to,{upgrade:true,headers:{'x-dsh-link':'1'}}))
+  b.stop();await until('gone',()=>!a.hosts())
+  assert.equal((await send(rpc+'session/list',{method:'POST',body:'{}'})).status,502)
+})
+test('the DSH version comes from the running program',()=>{
+  const dir=mkdtempSync(join(tmpdir(),'dslink-version-'))
+  try{
+    mkdirSync(join(dir,'lib'));writeFileSync(join(dir,'lib','bin.js'),'')
+    const as=name=>{writeFileSync(join(dir,'package.json'),JSON.stringify({name,version:'1.2.3'}));return dshVersion(join(dir,'lib','bin.js'))}
+    assert.deepEqual([as('@deepseek-ai/dsh'),as('@deepseek-ai/dsh-desktop-host'),as('something'),dshVersion('/nope')],['1.2.3','1.2.3',undefined,undefined])
+  }finally{rmSync(dir,{recursive:true,force:true})}
+})
+})

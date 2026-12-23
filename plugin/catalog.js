@@ -16,7 +16,7 @@ export function catalogRows(workspaces, archived, items) {
 }
 
 // Same encrypted, fixed-destination tunnel as the Web client, without opening a browser.
-export function readCatalog(dial) {
+function ask(dial,op) {
   const id=randomBytes(16).toString('hex')
   return new Promise((resolve,reject)=>{
     const req=http.request({path:'/api/dsh-link',method:'POST',headers:{
@@ -26,17 +26,27 @@ export function readCatalog(dial) {
       const chunks=[]
       res.on('error',reject).on('data',b=>{
         size+=b.length
-        if(size>4*1024*1024)res.destroy(Error('catalog too large'))
+        if(size>4*1024*1024)res.destroy(Error('answer too large'))
         else chunks.push(b)
       }).on('end',()=>{
         try{
           const data=JSON.parse(Buffer.concat(chunks))
-          if(!isPlainObject(data)||!Array.isArray(data.workspaces)||!data.workspaces.every(w=>isPlainObject(w)&&typeof w.id==='string'&&Array.isArray(w.sessions)))throw Error('incompatible')
-          resolve(data.workspaces)
+          if(!isPlainObject(data))throw Error('incompatible')
+          resolve(data)
         }catch(e){reject(e)}
       })
     })
     req.on('error',reject)
-    req.end('{"op":"catalog"}')
+    req.end(JSON.stringify({op}))
   })
+}
+export async function readCatalog(dial) {
+  const {workspaces}=await ask(dial,'catalog')
+  if(!Array.isArray(workspaces)||!workspaces.every(w=>isPlainObject(w)&&typeof w.id==='string'&&Array.isArray(w.sessions)))throw Error('incompatible')
+  return workspaces
+}
+// Which versions the other device runs. DSLINK before 0.6 does not say.
+export async function readAbout(dial) {
+  const about=await ask(dial,'about'),version=x=>typeof x==='string'&&x.length<60?cleanLine(x):undefined
+  return {dsh:version(about.dsh),dslink:version(about.dslink)}
 }

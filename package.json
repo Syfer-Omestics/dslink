@@ -1,8 +1,8 @@
 {
   "name": "dsh-dslink",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "displayName": "DSLINK",
-  "description": "DSLINK · 在局域网内或经自己的服务器连接多台 DSH，端到端加密",
+  "description": "DSLINK · 在本机 DSH 中直接使用其他电脑的会话，局域网直连或经自己的服务器，端到端加密",
   "license": "MIT",
   "type": "module",
   "repository": "github:Syfer-Omestics/dslink",

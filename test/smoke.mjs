@@ -3,7 +3,7 @@
 // Without an address it checks loading, key creation and that ssh starts. With one it also
 // registers on this machine (sudo dslink) and opens the cloud workspace.
 import {spawn,execFileSync} from 'node:child_process'
-import {mkdtempSync,mkdirSync,rmSync} from 'node:fs'
+import {mkdtempSync,mkdirSync,readFileSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join,resolve} from 'node:path'
 import {setTimeout as sleep} from 'node:timers/promises'
@@ -35,7 +35,10 @@ try{
   assert.deepEqual([fresh.address,fresh.pinned,fresh.pub,fresh.managed,fresh.hosts,fresh.sharing],['',false,'',false,[],false])
   assert.match(fresh.lan.code,/^([A-Z2-9]{4}-){4}[A-Z2-9]{4}$/)
   assert.deepEqual([fresh.lan.serve,fresh.lan.members],[false,[]])
-  console.log('plugin loaded')
+  const {dsh,dslink}=await api({op:'status'})
+  assert.match(String(dsh),/^\d+\.\d+\.\d+/,'devices compare DSH versions')
+  assert.equal(dslink,JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')).version)
+  console.log('plugin loaded in DSH',dsh)
   if(!address){
     const saved=await api({op:'configure',address:'127.0.0.1:9'})
     assert.equal(saved.issue,undefined)

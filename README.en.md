@@ -7,10 +7,10 @@ Connect [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH
 - **End-to-end encryption**: only the two devices can decrypt. The server forwards ciphertext. It cannot read content and stores no sessions.
 - **Local network mode**: turn any DSH into a local server and join from other computers with a pairing code. No internet server needed.
 - **Take over from another computer**: view, continue or stop a session that runs on another machine.
-- **Native DSH**: remote projects appear in the sidebar below your local workspaces. Models, skills, agent presets and `@` files come from the remote side.
+- **Native DSH**: projects of other computers are listed in DSH's own workspace list. Chat, approvals, questions, search, terminal and file panel work as for a local session. Models, skills, agent presets and `@` files come from the remote side.
 - **Small footprint**: the internet relay reuses the server's SSH port. No domain, certificate or extra open port.
 
-![A cloud workspace inside local DSH](docs/workspace.png)
+![Projects of this computer and another one side by side in DSH](docs/workspace.png)
 
 The plugin's interface and the server command output are in Chinese for now.
 
@@ -55,7 +55,17 @@ Open Settings → DSLINK, paste the connection address and press the blue button
 
 **3. Allow access**
 
-On the computer to be shared, press the sliders icon beside the remote workspace section, tick the devices to allow, and turn sharing on. The code below each device name should equal the safety code (本机验证码) on that device's settings page. This kind of sharing turns off when DSH restarts.
+On the computer to be shared, press the sliders icon beside 远程设备 (remote devices) in the sidebar, tick the devices to allow, and turn sharing on. The code below each device name should equal the safety code (本机验证码) on that device's settings page. This kind of sharing turns off when DSH restarts.
+
+## Using remote sessions
+
+Projects of other computers appear in the workspace list with the device name behind them, such as `api-server · mac-studio`. Mix them with local ones by dragging, start sessions in them, rename, archive and branch. Commands always run on the computer that has the project.
+
+The 远程设备 (remote devices) section shows the state of each device. The folder icon beside it adds a directory of another computer.
+
+- **Versions have to match.** Projects join the workspace list when both computers run the same DSH version. Otherwise they are listed under 远程设备 and open in a window of their own, with everything still available.
+- **Lost connections recover.** Projects are marked （离线） (offline) meanwhile. Remote tasks keep running, the page continues where it was once connected again, and pending approvals come back. Local sessions are not affected.
+- **Some things belong to one computer.** Settings, plugins and automations are always those of the computer you are using. Remote files cannot be opened with local apps. View them in the file panel instead.
 
 ## Optional: a cloud workspace
 
@@ -85,7 +95,9 @@ Run the install command again to upgrade. Devices, data and an existing cloud wo
 - `--join ADDRESS --name gpu-01` adds this machine to an existing hub as a workspace host. It needs no public IP.
 - `--uninstall` removes the program and keeps your data. Add `--purge` to delete the data too.
 
-**Upgrading from 0.4**: devices on 0.5 only talk end-to-end encrypted and never fall back, so upgrade the plugin on every computer and the cloud workspace.
+**Upgrading from 0.5**: upgrade one computer at a time. Old and new versions can connect to each other. Projects join the workspace list once both sides run 0.6, and open in a window of their own until then. The internet relay needs no upgrade. For a cloud workspace, run the install command again.
+
+**Upgrading from 0.4**: since 0.5, devices only talk end-to-end encrypted and never fall back, so upgrade the plugin on every computer and the cloud workspace.
 
 ## How it works
 
@@ -101,6 +113,7 @@ DSLINK is meant for one person or a small group who trust each other.
 - The server still sees device names, who is online, who connects to whom and when, and how much data flows.
 - On the internet, a device remembers the other's key at first contact and refuses a changed one. Only comparing the safety codes reveals a server that lied from the very start. Devices paired on a local network have already verified each other.
 - Workspace hosts installed with `--workspace` or `--join` accept every device registered on their hub, so the hub's administrator can give new devices access to them. They run as the unprivileged user `dshlab`.
+- Remote sessions are shown inside the page of your own DSH, but only as sessions. This computer accepts the other side's own sessions, workspaces and questions. Anything else it sends is ignored, such as posing as a local session, changing settings or loading code into the page.
 - A key registered on the server can only reach the relay. It cannot open a shell or forward ports.
 
 Please report vulnerabilities through [GitHub security advisories](https://github.com/Syfer-Omestics/dslink/security/advisories/new).

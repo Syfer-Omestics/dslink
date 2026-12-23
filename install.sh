@@ -111,14 +111,21 @@ install_plugin() {
   fi
 }
 
+remove_user() {
+  id "$1" &>/dev/null || return 0
+  pkill -KILL -u "$1" || true
+  for _ in $(seq 20); do pgrep -u "$1" >/dev/null || break; sleep 0.2; done
+  userdel -r "$1" 2>/dev/null || echo "未能完全删除用户 $1，请手动检查 /home/$1" >&2
+}
+
 uninstall() {
   systemctl disable --now dsh-workspace dsh-link 2>/dev/null || true
   rm -rf /etc/systemd/system/dsh-{link,workspace}.service /usr/local/bin/dslink "$base"
   systemctl daemon-reload
-  pkill -u dshlink 2>/dev/null || true
-  id dshlink &>/dev/null && userdel -r dshlink 2>/dev/null
+  rm -rf /etc/systemd/system/dsh-workspace.service.d
+  remove_user dshlink
   if [[ $purge = 1 ]]; then
-    id dshlab &>/dev/null && userdel -r dshlab 2>/dev/null
+    remove_user dshlab
     echo 'DSLINK 及全部工作区数据已删除。'
   else
     echo "DSLINK 已卸载。项目和会话保留在 $home，重新安装后可继续使用。"

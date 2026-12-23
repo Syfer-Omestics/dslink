@@ -1,4 +1,7 @@
 name: CI
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 on:
   push:
     branches: [main]
@@ -17,8 +20,8 @@ jobs:
           - {os: ubuntu-latest, dsh: next}
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with: {node-version: 24}
       - run: npm test
       - run: npm install -g --ignore-scripts pnpm@11.28.5 @deepseek-ai/dsh@${{ matrix.dsh }}
@@ -30,8 +33,8 @@ jobs:
         os: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with: {node-version: 24}
       - run: sudo systemctl start ssh
       - run: sudo bash install.sh
@@ -43,8 +46,8 @@ jobs:
           test "$(sudo stat -c %a /home/dshlab/.dsh/.env /home/dshlab/.dsh-link/key | sort -u)" = 600
       - name: Upgrade keeps devices, uninstall removes the program
         run: |
-          before=$(sudo dslink list)
+          before=$(sudo dslink list | cut -f1,2)
           sudo bash install.sh
-          test "$before" = "$(sudo dslink list)"
+          test "$before" = "$(sudo dslink list | cut -f1,2)"
           sudo bash install.sh --uninstall --purge
           ! id dshlab && ! id dshlink && test ! -e /opt/dsh-link

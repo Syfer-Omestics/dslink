@@ -58,12 +58,12 @@ function dsh(name,{sessions=[],spaces=[]}){
     cut(){self.down=true;for(const s of [...sockets])s.close()}}
   return self
 }
-function setup(t,{local,others,version='1',memory={},screen,settings=()=>false}){
+function setup(t,{local,others,version='1',memory={},screen,settings=()=>false,page:other}){
   const remote=Object.fromEntries(others),readers=new Set(),told={},store=new Map(Object.entries(memory)),view={screen,versions:{}},blocked=[]
   let status={dsh:version,hosts:others.map(([to,d])=>({id:to,name:d.name,via:'lan'})),lan:{members:others.map(([to])=>({id:to}))}}
   const connection={rpc:local.rpc,generation:{getSnapshot:()=>undefined,subscribe:()=>()=>{}},reconnect(){view.reconnected=true},
     openWebSocket:path=>path==='/api/remote.mux'?local.socket():remote[path.split('to=')[1]].socket()}
-  const native=page.createNative({connection,store,settings,wait:300,away:30,leave:80,again:50,onBlocked:d=>blocked.push(d.name),
+  const native=page.createNative({connection,store,settings,...(other&&{page:other}),wait:300,away:30,leave:80,again:50,onBlocked:d=>blocked.push(d.name),
     rpcFor:to=>remote[to].rpc,screen:()=>view.screen,
     async api(op,{to,sessions}){
       if(op==='own'){(told[to]??=new Set());sessions.forEach(x=>told[to].add(x));return {}}
@@ -193,9 +193,10 @@ test('workspaces of several computers can be mixed, and each keeps its own order
   await until('new one',()=>s.order().join()==='b2 · b,b1 · b,a2,a1,a3')
 })
 test('lists without a session follow the screen, settings always show this computer',async t=>{
-  let open=false
+  let open=false,other=false
   const a=dsh('a',{sessions:[row(1)],spaces:[space('wa',1)]}),b=dsh('b',{sessions:[row(2)],spaces:[space('wb',2)]})
-  const s=setup(t,{local:a,others:[[B,b]],settings:()=>open})
+  const s=setup(t,{local:a,others:[[B,b]],settings:()=>open,page:()=>other})
+  s.native.about(s.native.front)
   await s.ready()
   const who=async()=>(await s.call('models/catalog',{})).value.by
   s.view.screen=id(1);s.native.moved();assert.equal(await who(),'a')
@@ -203,13 +204,33 @@ test('lists without a session follow the screen, settings always show this compu
   await until('asked again',()=>s.events('llm/models-updated').length)
   assert.equal(s.store.get('dslink-screen'),B)
   open=true;assert.equal(await who(),'a')
+  assert.equal((await s.call('desktopFiles/open',{request:{path:'/a/settings.yml'}})).value.by,'a','settings can open the file they are kept in')
   const n=s.events('llm/models-updated').length;open=false
   await until('asked again after closing',()=>s.events('llm/models-updated').length>n)
   assert.equal((await s.call('desktopFiles/open',{request:{path:'/etc/hosts'}})).ok,false)
   assert.deepEqual(s.blocked,['b'])
-  assert(![...a.calls,...b.calls].includes('desktopFiles/open'))
+  assert(!b.calls.includes('desktopFiles/open'))
+  // The plugins page replaces a session without closing it.
+  const m=s.events('llm/models-updated').length
+  other=true;s.native.moved();assert.equal(await who(),'a')
+  await until('lists read for the session are not kept for the page',()=>s.events('llm/models-updated').length>m)
+  assert.equal((await s.call('desktopFiles/open',{request:{path:'/etc/hosts'}})).value.by,'a')
+  assert.equal(s.store.get('dslink-screen'),B,'the session is still the one to come back to')
+  other=false;s.native.moved();assert.equal(await who(),'b')
   s.view.screen=id(1);s.native.moved()
   assert.equal((await s.call('desktopFiles/open',{request:{path:'/etc/hosts'}})).value.by,'a')
+})
+test('an automation stays on this computer and is never pointed at another one by accident',async t=>{
+  const same={...space('wb',2),path:'/both'},a=dsh('a',{sessions:[row(1)],spaces:[{...space('wa',1),path:'/both'}]}),b=dsh('b',{sessions:[row(2)],spaces:[same,{...space('wc'),path:'/only "b"'}]})
+  const s=setup(t,{local:a,others:[[B,b]]})
+  await s.ready();await until('all',()=>s.order().length===3)
+  const make=target=>s.call('schedule/create',{request:{prompt:'"cwd":"/only"',target}})
+  assert.equal((await make({kind:'new_once',create:{cwd:'/both'}})).value.by,'a')
+  assert.equal((await make({kind:'session',sessionId:id(1)})).value.by,'a')
+  assert.equal((await make({kind:'new_once',create:{cwd:'/only "b"'}})).ok,false)
+  assert.equal((await make({kind:'session',sessionId:id(2)})).ok,false)
+  assert.deepEqual(s.blocked,['b','b'])
+  assert(!b.calls.some(x=>x.startsWith('schedule/')))
 })
 test('streams that were open before DSLINK arrived are opened again, once',async t=>{
   const a=dsh('a',{spaces:[space('wa')]}),b=dsh('b',{spaces:[space('wb')]})

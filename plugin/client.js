@@ -141,18 +141,19 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
      rpcFor(id)   DSH's request client for another device
      api(op,..)   DSLINK on this computer
      status       the latest DSLINK status: {get(),subscribe(fn)}
-     screen()     the session on screen
+     screen()     the session of the main view
+     page()       whether another page, such as the plugins, is in its place. Those describe this computer
      settings()   whether DSH's settings are open
      restart()    makes DSH open its own streams again
      store        remembers which device was on screen and how devices are mixed in the sidebar */
-  function createNative({connection,rpcFor,api,status,screen,settings=()=>false,store=new Map(),restart=()=>{},onBlocked=()=>{},wait=4000,away=3000,leave=30000,again=60000}){
+  function createNative({connection,rpcFor,api,status,screen,settings=()=>false,store=new Map(),restart=()=>{},page=()=>false,onBlocked=()=>{},wait=4000,away=3000,leave=30000,again=60000}){
     const before=connection.rpc.dslink,home=before?.home||connection.rpc
     const known=new Map(),owner=new Map(),asked=new Map(),watchers=new Set(),trace=[]
     const listeners=Object.fromEntries(MERGED.map(x=>[x,new Set()]))
     const tell=(endpoint,frame)=>{for(const q of listeners[endpoint])q.push(frame)}
     const emit=(event,...args)=>tell('$events',{type:'emit',event,args})
     const note=(...x)=>{trace.push(x);if(trace.length>500)trace.shift()}
-    let snapshot=[],closed=false,begun=false,apart=false,shown
+    let snapshot=[],closed=false,begun=false,apart=false,shown,kept
     const reached=new Set()
     const mine=blank(),devices=()=>[...known.values()].map(k=>k.d).filter(Boolean)
 
@@ -180,7 +181,7 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
     }
     const seen=d=>text=>{for(const [id] of text.matchAll(sessionIds))if(!owner.has(id))claim(d,id,false)}
     const of=id=>owner.get(id)?.d
-    const current=()=>of(screen())
+    const viewed=()=>of(screen()),current=()=>page()?undefined:viewed()
     function locate(v,depth=0){
       if(typeof v==='string')return of(v)
       if(v&&typeof v==='object'&&depth<6)for(const [k,x] of Object.entries(v))if(!prose.has(k)){const d=locate(x,depth+1);if(d)return d}
@@ -413,7 +414,7 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
         k.since??=Date.now()
         const removed=k.via==='lan'&&s.lan?.members&&!s.lan.members.some(m=>m.id===k.id)
         // A session on screen stays readable while its device is away.
-        if(k.mode!=='native'||removed||Date.now()-k.since>leave&&current()!==k.d){remove(k);moved=true}
+        if(k.mode!=='native'||removed||Date.now()-k.since>leave&&viewed()!==k.d){remove(k);moved=true}
       }
       if(moved)publish()
     }
@@ -483,6 +484,11 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
     // ---- requests of the page
     let subject=current
     const refused=d=>({ok:false,error:{code:'gateway/bad-request',message:'文件在 '+d.name+' 上，不能用本机的应用打开',details:{}}})
+    // The device a new automation would need: by its session, or by a workspace path only that device has.
+    function elsewhere(args){
+      const path=JSON.stringify(args).match(/"cwd":("(?:[^"\\]|\\.)*")/)?.[1],cwd=path&&JSON.parse(path)
+      return locate(args)||cwd&&!mine.items.some(w=>w.path===cwd)&&devices().find(d=>d.items.some(w=>w.path===cwd))||undefined
+    }
     async function search(channel,endpoint,payload,signal){
       const far=devices().filter(d=>!d.offline)
       const [own,...others]=await Promise.all([home.call(channel,endpoint,payload,signal),
@@ -528,6 +534,16 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
         const d=subject()
         if(d){note('blocked',endpoint);if(endpoint==='desktopFiles/open')onBlocked(d);return refused(d)}
       }
+      // DSH keeps its automations to itself and hands over only the path of a workspace. This computer may have the
+      // same path, and the task would quietly run here instead.
+      if(endpoint==='schedule/create'||endpoint==='schedule/edit'){
+        const d=elsewhere(args)
+        if(d){
+          note('blocked',endpoint)
+          onBlocked(d,'自动化任务在本机运行，不能使用 '+d.name+' 上的工作区或会话。请在那台电脑上添加')
+          return refused(d)
+        }
+      }
       if(endpoint==='session/search')return search(channel,endpoint,payload,signal)
       if(endpoint==='workspace/insertBefore')return move(channel,endpoint,payload,signal)
       const open=catalogs.has(endpoint)&&settings(),d=personal.test(endpoint)?undefined:catalogs.has(endpoint)?open?undefined:current():locate(args)
@@ -567,10 +583,10 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
     let recalling
     function recall(){recalling??=setInterval(()=>{if(!settings()){clearInterval(recalling);recalling=undefined;reread()}},300)}
     function moved(){
-      const d=current()
+      const v=viewed(),d=current()
+      if(v!==kept){kept=v;if(v)store.set('dslink-screen',v.id);else store.delete('dslink-screen')}
       if(d===shown)return
       shown=d
-      if(d)store.set('dslink-screen',d.id);else store.delete('dslink-screen')
       reread()
       publish()
     }
@@ -601,6 +617,8 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
     look()
     return {
       trace,current,moved,of,
+      // The device a file belongs to when only its path is known.
+      front:()=>settings()?undefined:current(),
       subscribe(f){watchers.add(f);return ()=>watchers.delete(f)},
       list:()=>snapshot,
       about(find){subject=find},
@@ -626,9 +644,10 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
     const {installConnection}=require('@deepseek-ai/dsh-client-connection/client')
     let native,list,screen,menu
     const memory={get(k){try{return localStorage.getItem(k)||undefined}catch{}},set(k,v){try{localStorage.setItem(k,v)}catch{}},delete(k){try{localStorage.removeItem(k)}catch{}}}
-    const elsewhere=d=>ctx.get('contextMenus')?.notify('它在 '+d.name+' 上，不能用本机的应用打开')
+    const elsewhere=(d,why='它在 '+d.name+' 上，不能用本机的应用打开')=>ctx.get('contextMenus')?.notify(why)
     native=createNative({connection:ctx.get('connection'),api,status,store:memory,onBlocked:elsewhere,restart:()=>ctx.get('remote')?.streams?.reconnect?.(),
       settings:()=>!!document.querySelector('[data-shortcut-modal="settings"]'),
+      page:()=>(ctx.get('layout')?.panelInfo?.getSnapshot().activePanelId??null)!==null,
       screen(){
         const now=ctx.get('sessions')?.list.getSnapshot()
         if(now!==list){list=now;screen=Object.values(now?.byId||{}).find(s=>s.retainedBy?.mainView>0)?.id}
@@ -643,17 +662,19 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
       }})
     window.__dslink=native
     ctx.effect(()=>()=>{native.close();delete window.__dslink;document.documentElement.removeAttribute('data-dslink-far')},'DSLINK: native sessions')
-    ctx.inject(['sessions'],c=>c.effect(()=>c.sessions.list.subscribe(()=>queueMicrotask(()=>{
+    const follow=()=>queueMicrotask(()=>{
       native.moved()
       document.documentElement.toggleAttribute('data-dslink-far',!!native.current())
-    })),'DSLINK: follow the screen'))
+    })
+    ctx.inject(['sessions'],c=>c.effect(()=>c.sessions.list.subscribe(follow),'DSLINK: follow the screen'))
+    ctx.inject(['layout'],c=>c.effect(()=>c.layout.panelInfo.subscribe(follow),'DSLINK: follow the pages'))
     // A menu may be about another session than the one on screen. Its action runs just after it closes.
     ctx.inject(['contextMenus'],c=>c.effect(()=>c.contextMenus.active.subscribe(()=>{
       const target=c.contextMenus.active.getSnapshot()
       if(target)menu={id:target.value?.sessionId||target.value?.workspaceId,until:Infinity}
       else if(menu)menu.until=Date.now()+1500
     }),'DSLINK: menu target'))
-    const subject=()=>menu?.id&&Date.now()<menu.until?native.of(menu.id):native.current()
+    const subject=()=>menu?.id&&Date.now()<menu.until?native.of(menu.id):native.front()
     native.about(subject)
     // A few things do not pass DSH's request channel and name only a path: images in a conversation, and
     // opening a folder with an app of this computer.

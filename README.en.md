@@ -2,7 +2,11 @@
 
 English | [中文](README.md)
 
-Connect [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH) on several computers so that each is a remote workspace for the others. Computers on the same network connect directly. Elsewhere they go through a server you own.
+**Secure, fast, native.**
+
+Continue a project on another computer from your own [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH) workspace list. Files, terminals and tasks stay on the project host. Switch sessions to change machines.
+
+Device connections use end-to-end encryption and favor a direct local route. Away from home, you can use your own relay.
 
 - **End-to-end encryption**: only the two devices can decrypt. The server forwards ciphertext. It cannot read content and stores no sessions.
 - **Local network mode**: turn any DSH into a local server and join from other computers with a pairing code. No internet server needed.
@@ -117,5 +121,11 @@ DSLINK is meant for one person or a small group who trust each other.
 - A key registered on the server can only reach the relay. It cannot open a shell or forward ports.
 
 Please report vulnerabilities through [GitHub security advisories](https://github.com/Syfer-Omestics/dslink/security/advisories/new).
+
+## Development plans
+
+In 0.6.0, `localhost` in the sidebar browser still points to the computer running the browser. A dev server started in a remote terminal runs on the project host.
+
+The [product principles](docs/product.md) and proposed designs for [0.7.0 remote preview](docs/0.7.0.md) and [0.8.0 SSH hosts](docs/0.8.0.md) are in Chinese. See [Releases](https://github.com/Syfer-Omestics/dslink/releases) for shipped features.
 
 [MIT](LICENSE) · [Third-party code](THIRD_PARTY.md)

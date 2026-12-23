@@ -1,4 +1,9 @@
-# DSLINK
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/dslink-dark.svg">
+    <img src="docs/dslink.svg" width="320" alt="DSLINK">
+  </picture>
+</h1>
 
 [English](README.en.md) | 中文
 

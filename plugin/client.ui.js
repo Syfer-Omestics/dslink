@@ -106,6 +106,30 @@ window.__ModuleLoader__.load({id:'dsh-dslink',chunk:'client.ui.js',factory:requi
     down:'m6 9 6 6 6-6',right:'m9 6 6 6-6 6',close:'M5 5l14 14M5 19 19 5',
     cloud:'M6 18a4.5 4.5 0 0 1-.5-9A6.5 6.5 0 0 1 18 9a4.5 4.5 0 0 1 0 9Z'
   }
+  // Inline the artwork in the UI chunk so it also works on dsh-app: without an asset server.
+  const whales=[
+    'M209 632C185 602 172 560 172 514C172 390 285 286 421 299C447 302 485 273 525 282C536 285 538 293 528 301C509 317 515 332 536 350L622 421L521 524C470 477 418 448 361 448C275 448 211 527 209 632Z       M456 374C486 357 522 388 537 422C515 439 490 426 487 404C485 384 475 378 456 377Q452 376 456 374Z',
+    'M272 496C246 565 323 635 390 640C423 643 360 576 404 581C456 587 482 685 577 647C495 759 339 781 252 687C207 638 211 559 272 496Z',
+    'M472 605C613 478 714 329 867 347C876 381 911 391 946 426C954 395 859 378 892 279C897 263 905 263 911 279C926 318 969 309 985 355C1012 329 1041 360 1071 296C1078 282 1086 285 1088 301C1095 353 1068 393 1019 406C1007 410 1015 423 1020 435C1071 563 980 683 873 694C860 695 859 706 872 709L900 715C927 721 919 738 895 744C797 770 693 726 607 643L713 544C764 593 809 612 867 612C976 612 985 449 865 449C768 449 664 555 574 625C536 655 496 631 472 605Z       M742 620C773 601 809 632 823 667C800 683 777 671 773 650C770 630 761 624 742 623Q738 622 742 620Z'
+  ]
+  const letters=[
+    'M250 862H308C409 862 409 992 308 992H250ZM287 894V960H308C359 960 359 894 308 894Z',
+    'M506 876L488 902C467 887 436 885 436 899C436 915 510 907 510 952C510 1002 435 1006 394 976L414 951C440 969 473 970 473 956C473 940 400 948 400 902C400 858 462 846 506 876Z',
+    'M529 862H566V960H630V992H529Z',
+    'M651 862H688V992H651Z',
+    'M715 862H749L804 932V862H840V992H808L751 919V992H715Z',
+    'M867 862H904V915L950 862H994L944 918L997 992H953L919 945L904 962V992H867Z'
+  ]
+  function Logo({full=false,width=24}){
+    const gradient='dslink-'+R.useId()
+    const path=(d,key)=>h('path',{key,d})
+    return h('svg',{className:'dl-logo',width,viewBox:full?'70 160 2510 700':'130 240 1000 540',fillRule:'evenodd',
+      ...(full?{role:'img','aria-label':'DSLINK'}:{'aria-hidden':true})},
+      h('defs',null,h('linearGradient',{id:gradient,gradientUnits:'userSpaceOnUse',x1:690,y1:670,x2:929,y2:418},
+        h('stop',{stopColor:'var(--dl-blue)'}),h('stop',{offset:1,stopColor:'var(--dl-sky)'}))),
+      h('g',{fill:'var(--dl-blue)'},path(whales[0],0),path(whales[1],1),h('path',{fill:'url(#'+gradient+')',d:whales[2]})),
+      full&&h('g',{transform:'translate(785 -1066) scale(1.7)',fill:'var(--dl-ink)'},letters.map(path)))
+  }
   function icon(id,w=16){return h('svg',{width:w,height:w,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',strokeWidth:1.7,strokeLinecap:'round',strokeLinejoin:'round','aria-hidden':true},h('path',{d:paths[id]}))}
   const action=(label,id,onClick)=>h('button',{className:'dl-icon',title:label,'aria-label':label,onClick},icon(id))
   const text=(s)=>h('span',{className:'dl-text'},s)
@@ -117,6 +141,8 @@ window.__ModuleLoader__.load({id:'dsh-dslink',chunk:'client.ui.js',factory:requi
   .dl{--muted:var(--dsw-alias-label-tertiary,#84878d);--hover:var(--dsw-alias-interactive-bg-hover,#8882);font:inherit;color:var(--dsw-alias-label-primary,inherit);min-width:0}
   .dl button{background:none;font:inherit;color:inherit;cursor:pointer;padding:0;border:0;display:flex;align-items:center;text-align:left;gap:7px;min-width:0}
   .dl svg{flex:none}
+  .dl .dl-logo{display:block;height:auto;max-width:100%;--dl-blue:#0437f4;--dl-sky:#00a7fa;--dl-ink:#091039}
+  body[data-ds-dark-theme] .dl .dl-logo{--dl-blue:#5489ff;--dl-sky:#43deff;--dl-ink:#fff}
   .dl button:focus-visible{outline:2px solid #5582ff;outline-offset:-2px}
   .dl-list{margin:7px 0 0;flex:none}
   .dl-row,.dl-title,.dl-bar{display:flex;align-items:center;gap:4px}
@@ -127,6 +153,8 @@ window.__ModuleLoader__.load({id:'dsh-dslink',chunk:'client.ui.js',factory:requi
   body:has(.dl-shell) [data-slot="sidebar.workspaces"] [class*="_folderActive"]{color:var(--dsw-alias-label-tertiary)!important}
   .dl-row:hover,.dl button.dl-icon:hover,.dl .dl-on{background:var(--hover)}
   .dl-row>button:first-child,.dl-title>button:first-child{flex:1;align-self:stretch}
+  .dl-title>button:first-child{container-type:inline-size}
+  @container (width < 116px){.dl-title .dl-logo{display:none}}
   .dl-row>button:first-child>svg{color:var(--muted)}
   .dl-row[data-current] button:first-child svg,.dl-live{color:var(--dsw-alias-state-business-primary,#477fff)}
   .dl-text{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -316,7 +344,7 @@ window.__ModuleLoader__.load({id:'dsh-dslink',chunk:'client.ui.js',factory:requi
     const button=(label,fn,primary=false)=>h('button',{className:'dl-button'+(primary?' dl-primary':''),disabled:busy,onClick:fn},label)
     return h('div',{className:'dl',style:{display:'grid',padding:'16px 4px 42px',gap:18,fontSize:14,lineHeight:1.6}},
       h('style',null,css),
-      h('strong',{style:{fontSize:20}},'DSLINK'),
+      h(Logo,{full:true,width:156}),
       notice&&h('div',{role:'status',className:notice==='已复制'?undefined:'dl-msg'},notice),
       info.lan&&h(Lan,{lan:info.lan,act,busy}),
       h('div',{style:card},
@@ -451,7 +479,7 @@ window.__ModuleLoader__.load({id:'dsh-dslink',chunk:'client.ui.js',factory:requi
       })
     }
     const header=h('div',{className:'dl-title'},
-      h('button',{'aria-expanded':!fold.all,onClick:()=>change('all')},'远程设备',icon(fold.all?'right':'down',13)),
+      h('button',{'aria-expanded':!fold.all,onClick:()=>change('all')},h(Logo,null),'远程设备',icon(fold.all?'right':'down',13)),
       apart.length>0&&action('刷新远程项目','sync',reload),action('连接与共享','settings',()=>show('manage')),
       action('添加远程目录','add',()=>{choose(hosts[0]?.id||'');edit('');show('add')}))
     const empty=h('div',{className:'dl-path'},mates.length||data.lan?.running?'暂无其他设备在线':data.error||data.problem||(data.self?'暂无可访问的在线设备':'等待 SSH 连接…'))
@@ -459,7 +487,7 @@ window.__ModuleLoader__.load({id:'dsh-dslink',chunk:'client.ui.js',factory:requi
     const btn=(label,onClick,primary)=>h('button',{className:'dl-button'+(primary?' dl-primary':''),onClick},label)
     const modal=dialog&&createPortal(h('div',{className:'dl dl-dialog',onClick:()=>show('')},
       h('div',{className:'dl-box',role:'dialog','aria-modal':true,onClick:e=>e.stopPropagation()},
-        h('div',{className:'dl-bar'},h('strong',{className:'dl-text'},dialog==='add'?'添加远程目录':'连接与共享'),action('关闭','close',()=>show(''))),
+        h('div',{className:'dl-bar'},h(Logo,{width:32}),h('strong',{className:'dl-text'},dialog==='add'?'添加远程目录':'连接与共享'),action('关闭','close',()=>show(''))),
         dialog==='add'?(hosts.length?h(R.Fragment,null,
           h('select',{'aria-label':'远程主机',value:destination,onChange:e=>choose(e.target.value)},...hosts.map(d=>h('option',{value:d.id,key:d.id},d.name))),
           h('input',{autoFocus:true,'aria-label':'远程目录',placeholder:'远程已有目录的绝对路径',value:path,onChange:e=>edit(e.target.value)}),
@@ -485,7 +513,7 @@ window.__ModuleLoader__.load({id:'dsh-dslink',chunk:'client.ui.js',factory:requi
         err&&h('p',{className:'dl-msg'},err))),document.body)
     return h(R.Fragment,null,h('style',null,css),list,modal,
       target&&h(Panel,{key:target.host,target,lost:!byId[target.host],close,success}),
-      (!wide||!mount||data.sharing)&&h('div',{className:'dl'},h('button',{onClick:()=>show('manage'),title:'连接与共享',className:'dl-row'},icon('cloud'),wide&&(data.sharing?'正在共享本机':'远程设备'))))
+      (!wide||!mount||data.sharing)&&h('div',{className:'dl'},h('button',{onClick:()=>show('manage'),title:'连接与共享','aria-label':wide?undefined:'连接与共享',className:'dl-row'},h(Logo,null),wide&&(data.sharing?'正在共享本机':'远程设备'))))
   }
   return {show(ctx,shared){
     ({native,status,api}=shared)

@@ -150,8 +150,9 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
      page()       whether another page, such as the plugins, is in its place. Those describe this computer
      settings()   whether DSH's settings are open
      restart()    makes DSH open its own streams again
-     store        remembers which device was on screen and how devices are mixed in the sidebar */
-  function createNative({connection,rpcFor,api,status,screen,settings=()=>false,store=new Map(),restart=()=>{},page=()=>false,onBlocked=()=>{},wait=4000,away=3000,leave=30000,again=60000}){
+     store        remembers which device was on screen and how devices are mixed in the sidebar
+     loaded(id)   the part of a conversation that DSH has on this page: {entries,hasMore} */
+  function createNative({connection,rpcFor,api,status,screen,loaded=()=>undefined,settings=()=>false,store=new Map(),restart=()=>{},page=()=>false,onBlocked=()=>{},wait=4000,away=3000,leave=30000,again=60000}){
     const before=connection.rpc.dslink,home=before?.home||connection.rpc
     const known=new Map(),owner=new Map(),asked=new Map(),watchers=new Set(),trace=[]
     const listeners=Object.fromEntries(MERGED.map(x=>[x,new Set()]))
@@ -243,7 +244,7 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
 
     // ---- other devices
     function device(k){
-      const life=new AbortController(),d={...blank(),id:k.id,name:k.name,sessions:new Map(),projections:new Map(),reads:new Map(),offline:false,rpc:rpcFor(k.id)}
+      const life=new AbortController(),d={...blank(),id:k.id,name:k.name,sessions:new Map(),stamps:new Map(),projections:new Map(),reads:new Map(),offline:false,rpc:rpcFor(k.id)}
       let timer,first=true
       const parts={}
       d.ready=Promise.all(['list','workspaces'].map(x=>new Promise(ok=>{parts[x]=ok})))
@@ -264,6 +265,7 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
           while(!life.signal.aborted&&!present(d.id))await new Promise(ok=>{const stop=status.subscribe(()=>{stop();ok()});life.signal.addEventListener('abort',ok,{once:true})})
           if(!first&&!life.signal.aborted){
             const p=await api('peer',{to:d.id}).catch(()=>({}))
+            if(p.dsh)k.changes=lists(p)
             if(p.dsh&&(!alike(p.dsh,status.get().dsh)||able(p)!==k.preview))settle(k,p)
           }
           first=false
@@ -283,16 +285,32 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
       function put(s,announce){
         if(!claim(d,s.sessionId))return
         const old=d.sessions.get(s.sessionId)
-        d.sessions.set(s.sessionId,s)
+        d.sessions.set(s.sessionId,s);d.stamps.delete(s.sessionId)
         if(announce||JSON.stringify(old)!==JSON.stringify(s))emit('api-session/added',s)
       }
-      function gone(id){if(d.sessions.delete(id))emit('api-session/removed',id)}
-      d.refresh=async()=>{
+      function gone(id){d.stamps.delete(id);if(d.sessions.delete(id))emit('api-session/removed',id)}
+      // The device stamps every session it lists. It gets the stamps back and answers with what is different. What
+      // changed on this page since then has lost its stamp, so it is always compared again.
+      async function changes(){
+        if(!k.changes)return
+        const known=Object.fromEntries([...d.sessions.keys()].map(id=>[id,d.stamps.get(id)||'']))
+        const c=await api('sessions',{to:d.id,known}).catch(()=>{})
+        if(Array.isArray(c?.items)&&Array.isArray(c.gone))return c
+      }
+      async function everything(){
         const r=await d.rpc.call('/api','session/list',{args:{_request:{}}},life.signal)
-        if(!r.ok||life.signal.aborted)return
+        if(!r.ok)return
         const now=new Set(r.value.items.map(s=>s.sessionId))
-        for(const id of [...d.sessions.keys()])if(!now.has(id))gone(id)
-        r.value.items.forEach(s=>put(s))
+        return {items:r.value.items,gone:[...d.sessions.keys()].filter(id=>!now.has(id))}
+      }
+      d.refresh=async()=>{
+        const c=await changes()||await everything()
+        if(!c||life.signal.aborted)return
+        c.gone.forEach(gone)
+        for(const s of c.items){
+          put(s)
+          if(c.stamps?.[s.sessionId]&&d.sessions.get(s.sessionId)===s)d.stamps.set(s.sessionId,c.stamps[s.sessionId])
+        }
         parts.list()
       }
       function withdraw(){for(const [id,x] of asked)if(x.d===d){asked.delete(id);tell('$events',{type:'cancel',eventId:id})}}
@@ -314,6 +332,7 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
           const s=d.sessions.get(a)
           if(s&&f.event==='api-session/status')d.sessions.set(a,{...s,running:b})
           if(s&&f.event==='api-session/activity')d.sessions.set(a,{...s,updatedAt:b})
+          if(d.sessions.get(a)!==s)d.stamps.delete(a)
           emit(f.event,...f.args)
         }
       },withdraw)
@@ -342,6 +361,7 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
         const ids=[...owner].filter(([id,o])=>o.d===d&&id.startsWith('session-')).map(([id])=>id)
         if(ids.length)api('own',{to:d.id,sessions:ids}).catch(()=>{})
       }
+      d.closed=()=>life.signal.aborted
       d.close=()=>{
         life.abort(Error('DSLINK: device left'))
         clearTimeout(timer);d.link.close();withdraw()
@@ -351,8 +371,8 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
       }
       return d
     }
-    // Whether it can show its development pages here.
-    const able=p=>!!p.capabilities?.includes('preview.http.v1')
+    // Whether it can show its development pages here, and whether it can say what changed in its list.
+    const able=p=>!!p.capabilities?.includes('preview.http.v1'),lists=p=>!!p.capabilities?.includes('sessions.changes.v1')
     const present=id=>!!status.get().hosts?.some(h=>h.id===id)
     function publish(){
       snapshot=[...known.values()].map(k=>({id:k.id,name:k.name,via:k.via,mode:k.mode,note:k.note,preview:k.preview===true,offline:k.mode==='native'?k.d.offline:!present(k.id)}))
@@ -368,7 +388,7 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
     function settle(k,p){
       if(known.get(k.id)!==k)return
       const own=status.get().dsh
-      if(!p.problem)k.preview=able(p)
+      if(!p.problem){k.preview=able(p);k.changes=lists(p)}
       if(p.problem){k.note=p.problem;k.timer=setTimeout(probe,5000,k)}
       else if(alike(p.dsh,own)&&!apart){
         k.note=undefined
@@ -486,7 +506,69 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
       if(Object.hasOwn(listeners,endpoint)){note('merged',endpoint);return merged(endpoint,payload,signal)}
       const d=personal.test(endpoint)?undefined:locate(payload?.args)
       note(d?.name||'local',endpoint,'stream')
+      if(d&&endpoint==='session/follow'&&payload.args.request)return conversation(d,endpoint,payload,signal)
       return (d?.link||here).open(endpoint,payload,signal,uplink)
+    }
+
+    /* ---- a conversation after a lost connection. DSH asks for its last page again and puts that in the place of
+       everything it had, so whoever was reading further up loses the place. Here the device is asked for its last
+       message only, then for what is missing before it. DSH gets back what it had, with the new part at the end. */
+    const spoken=new Set(['user/message','assistant/message']),MOST=500 // messages, the most DSH hands out at once
+    const seqOf=x=>x.event.seq
+    const equal=(a,b)=>a===b||!!a&&!!b&&typeof a==='object'&&typeof b==='object'&&Array.isArray(a)===Array.isArray(b)&&
+      Object.keys(a).length===Object.keys(b).length&&Object.keys(a).every(x=>Object.hasOwn(b,x)&&equal(a[x],b[x]))
+    // Words of a reply that is still being written are not part of the record. What follows a gap is fetched again.
+    function held(address){
+      const w=loaded(address?.childSessionId||address?.sessionId),records=[]
+      for(const x of w?.entries||[]){
+        if(x.type!=='event')continue
+        if(records.length&&seqOf(x)!==seqOf(records.at(-1))+1)break
+        records.push(x)
+      }
+      return records.length?{records,hasMore:w.hasMore,first:seqOf(records[0]),last:seqOf(records.at(-1))}:undefined
+    }
+    // Returns nothing when the two do not fit together or too much is missing. Then the last page has to do.
+    async function complete(d,frame,address,signal){
+      const have=held(address)
+      let records=frame.records
+      if(!have||!records?.length||frame.cursor<have.last)return
+      const share=Math.max(.05,have.records.filter(x=>spoken.has(x.event.type)).length/have.records.length)
+      for(let asked=0;seqOf(records[0])>have.last;){
+        const beforeSeq=seqOf(records[0]),maxMessages=asked+1+Math.ceil((beforeSeq-have.last)*share)
+        if((asked+=maxMessages)>MOST)return
+        const r=await d.rpc.call('/api','session/page',{args:{request:{address,throughSeq:frame.cursor,beforeSeq,maxMessages}}},signal).catch(()=>{throw lost()})
+        if(!r.ok||!r.value.records.length)return
+        records=[...r.value.records,...records]
+      }
+      // A device that crashed may have lost its last events and written others under the same numbers.
+      for(const x of records)if(seqOf(x)<=have.last&&seqOf(x)>=have.first&&!equal(x.event,have.records[seqOf(x)-have.first].event))return
+      const now=held(address) // an older page may have arrived in the meantime
+      if(now?.last!==have.last)return
+      const news=records.filter(x=>seqOf(x)>have.last)
+      note('resumed',d.name,news.length)
+      return {...frame,records:[...now.records,...news],hasMore:now.hasMore}
+    }
+    async function* conversation(d,endpoint,payload,signal){
+      const request=payload.args.request,brief={args:{...payload.args,request:{...request,maxMessages:1,turnWindow:undefined}}}
+      for(let n=1,plain=false;;){
+        const short=!plain&&!!held(request.address)
+        let begun=false
+        try{
+          for await(const f of d.link.open(endpoint,short?brief:payload,signal)){
+            const out=begun||!short?f:f.type==='snapshot'&&await complete(d,f,request.address,signal)
+            if(!out)break
+            begun=true
+            yield out
+          }
+          if(begun||!short)return
+          plain=true
+        }catch(e){
+          // DSH gives up on a conversation that fails twice before it has begun. On a poor line that happens easily.
+          if(begun||signal.aborted||d.closed()||e.dshRemoteStreamFailure?.kind!=='carrier')throw e
+          plain||=n>2
+          await sleep(Math.min(250*n++,5000),signal)
+        }
+      }
     }
 
     // ---- requests of the page
@@ -661,6 +743,7 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
         if(now!==list){list=now;screen=Object.values(now?.byId||{}).find(s=>s.retainedBy?.mainView>0)?.id}
         return screen
       },
+      loaded:id=>ctx.get('sessions')?.binding?.(id)?.eventSource?.getSnapshot(),
       // DSH's own request code with another address, so its binary answers work too.
       rpcFor(id){
         let rpc

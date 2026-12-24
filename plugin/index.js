@@ -4,7 +4,7 @@ import {uploadRoute} from './upload.js'
 import {readFileSync} from 'node:fs'
 import {homedir,hostname} from 'node:os'
 import {dirname,join} from 'node:path'
-import {catalogRows} from './catalog.js'
+import {CHANGES,catalogRows,sessionChanges} from './catalog.js'
 import {cloud} from './cloud.js'
 import {createLan} from './lan.js'
 import {createLink} from './link.js'
@@ -124,8 +124,9 @@ export function apply(ctx){
       try {
         const body=await req.json(),{op,to,parent,address}=body
         if(req.headers.has('x-dsh-link')){
-          if(op!=='catalog')return Response.json({remote:true,...op==='about'&&{...versions,capabilities:[PREVIEW]}})
+          if(op!=='catalog'&&op!=='sessions')return Response.json({remote:true,...op==='about'&&{...versions,capabilities:[PREVIEW,CHANGES]}})
           const {items}=await ctx.sessionController.list({},req.signal)
+          if(op==='sessions')return Response.json(sessionChanges(items,body.known))
           const registry=ctx.workspaceRegistry
           return Response.json({workspaces:catalogRows(registry.list(),registry.archivedSessionIds,items)})
         }
@@ -147,6 +148,9 @@ export function apply(ctx){
         if(op==='catalog')
           try{return Response.json({workspaces:await link.catalog(to)})}
           catch(e){return Response.json({problem:e.code&&/[\u4e00-\u9fff]/.test(e.message)?e.message:'读取失败，请检查插件版本'})}
+        if(op==='sessions')
+          try{return Response.json(await link.sessions(to,body.known))}
+          catch{return Response.json({problem:'读取失败'})} // the page asks for the whole list instead
         if(op==='peer')
           try{return Response.json(await link.about(to))}
           catch(e){return Response.json({problem:e.code&&/[\u4e00-\u9fff]/.test(e.message)?e.message:'暂时无法连接'})}

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {mkdtemp,readFile,readdir,rm,symlink} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {catalogRows} from '../plugin/catalog.js'
+import {catalogRows,sessionChanges} from '../plugin/catalog.js'
 import {leaf,storeFile} from '../plugin/upload.js'
 import {gateway} from '../plugin/gateway.js'
 import http from 'node:http'
@@ -52,4 +52,13 @@ test('iframe only allows its designated DSH origin and uses a partitioned sessio
  }
  assert.equal((await request('GET')).headers['content-security-policy'],'frame-ancestors '+parent)
  assert.match((await request('POST')).headers['set-cookie'][0],/HttpOnly; Path=\/; SameSite=None; Secure; Partitioned/)
+})
+
+test('a list is answered with what the other device does not have yet',()=>{
+  const one={sessionId:'s1',running:false},two={sessionId:'s2',running:false},all=sessionChanges([one,two],{})
+  assert.deepEqual(all.items,[one,two]);assert.deepEqual(all.gone,[])
+  assert.deepEqual(sessionChanges([one,two],all.stamps),{items:[],stamps:{},gone:[]})
+  const next=sessionChanges([{...one,running:true}],all.stamps)
+  assert.deepEqual([next.items,next.gone],[[{...one,running:true}],['s2']]);assert.notEqual(next.stamps.s1,all.stamps.s1)
+  for(const known of [undefined,null,[],'x',{s1:7,__proto__:{s2:all.stamps.s2}}])assert.equal(sessionChanges([one,two],known).items.length,2)
 })

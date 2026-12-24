@@ -9,6 +9,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {setTimeout as sleep} from 'node:timers/promises'
 import {createNative,dshVersion} from '../plugin/native.js'
+import {sessionChanges} from '../plugin/catalog.js'
 import {device,freePort,until} from './devices.mjs'
 let page
 new Function('window','location',readFileSync(new URL('../plugin/client.js',import.meta.url),'utf8'))(
@@ -25,7 +26,7 @@ function dsh(name,{sessions=[],spaces=[]}){
     'session/control':()=>({type:'baseline',value:{projections:Object.fromEntries(sessions.map(s=>[s.sessionId,{asOfSeq:1,values:{title:name}}]))}}),
     'sessionStatus/follow':()=>({type:'baseline',items:[]})
   }
-  const self={name,calls,answers:{},spaces,sessions,down:false,
+  const self={name,calls,answers:{},opens:{},spaces,sessions,down:false,
     rpc:{call:async(channel,endpoint,payload)=>{
       calls.push(endpoint);self.last=payload.args
       if(self.down)throw Error('unreachable')
@@ -46,7 +47,7 @@ function dsh(name,{sessions=[],spaces=[]}){
           if(m.type==='open'){
             const x={endpoint:m.endpoint,push:value=>fire('message',{data:JSON.stringify({type:'item',streamId:m.streamId,value})})}
             mine.add(x);streams.add(x);calls.push(m.endpoint+' stream')
-            queueMicrotask(()=>x.push(first[m.endpoint]?.()??{by:name}))
+            queueMicrotask(()=>x.push(self.opens[m.endpoint]?.(m.payload.args.request)??first[m.endpoint]?.()??{by:name}))
           }
         },
         close(){if(s.readyState===3)return;s.readyState=3;sockets.delete(s);for(const x of mine)streams.delete(x);queueMicrotask(()=>fire('close'))}}
@@ -55,7 +56,8 @@ function dsh(name,{sessions=[],spaces=[]}){
       return s
     },
     push(endpoint,value){for(const x of streams)if(x.endpoint===endpoint)x.push(value)},
-    cut(){self.down=true;for(const s of [...sockets])s.close()}}
+    cut(){self.down=true;for(const s of [...sockets])s.close()},
+    blink(){for(const s of [...sockets])s.close()}}
   return self
 }
 function setup(t,{local,others,version='1',memory={},screen,settings=()=>false,page:other}){
@@ -64,10 +66,11 @@ function setup(t,{local,others,version='1',memory={},screen,settings=()=>false,p
   const connection={rpc:local.rpc,generation:{getSnapshot:()=>undefined,subscribe:()=>()=>{}},reconnect(){view.reconnected=true},
     openWebSocket:path=>path==='/api/remote.mux'?local.socket():remote[path.split('to=')[1]].socket()}
   const native=page.createNative({connection,store,settings,...(other&&{page:other}),wait:300,away:30,leave:80,again:50,onBlocked:d=>blocked.push(d.name),
-    rpcFor:to=>remote[to].rpc,screen:()=>view.screen,
-    async api(op,{to,sessions}){
+    rpcFor:to=>remote[to].rpc,screen:()=>view.screen,loaded:x=>view.window?.[x],
+    async api(op,{to,sessions,known}){
       if(op==='own'){(told[to]??=new Set());sessions.forEach(x=>told[to].add(x));return {}}
-      return remote[to].down?{problem:'off'}:{id:to,dsh:view.versions[to]||'1'}
+      if(op==='sessions')return remote[to].compare(known)
+      return remote[to].down?{problem:'off'}:{id:to,dsh:view.versions[to]||'1',capabilities:remote[to].compare&&['sessions.changes.v1']}
     },
     status:{get:()=>status,subscribe:f=>{readers.add(f);return ()=>readers.delete(f)}}})
   const stop=new AbortController(),heard=Object.fromEntries(['$events','workspace/follow','session/control','sessionStatus/follow'].map(x=>[x,[]]))
@@ -268,6 +271,113 @@ test('streams that were open before DSLINK arrived are opened again, once',async
   await until('old streams end',()=>ended.length===2)
   assert.deepEqual([restarts,...ended],[1,'carrier','carrier'])
 })
+// A conversation on another device, answered the way DSH does: pages end at a cut and are counted in messages.
+function talk(n){
+  const kinds=['turn/start','user/message','assistant/message','turn/end'],event=(seq,more)=>({type:'event',event:{type:kinds[seq%4],seq,time:1000+seq,data:{text:'e'+seq,...more}}})
+  const log=Array.from({length:n},(_,i)=>event(i)),asked=[]
+  function page({beforeSeq=log.length,maxMessages}){
+    let from=beforeSeq,left=maxMessages
+    while(from>0&&left>0)if(/message/.test(log[--from].event.type))left--
+    const records=structuredClone(log.slice(from,beforeSeq))
+    return {records,hasMore:from>0}
+  }
+  return {log,asked,event,
+    attach(d){
+      d.opens['session/follow']=r=>{asked.push(['open',r.maxMessages,r.turnWindow]);return {type:'snapshot',cursor:log.length-1,assistantStream:{revision:0},projections:{asOfSeq:log.length-1},...page(r)}}
+      d.answers['session/page']=async({request:r})=>{asked.push(['page',r.beforeSeq,r.maxMessages]);assert.equal(r.throughSeq,log.length-1);const p=page(r);p.records.forEach(x=>assert(x.event.seq<r.beforeSeq));return {ok:true,value:p}}
+    },
+    window:(from,to,hasMore=from>0)=>({entries:structuredClone(log.slice(from,to+1)),hasMore})}
+}
+const usual={maxMessages:500,turnWindow:{minMessages:50,minTurns:2}},seqs=f=>f.records.map(x=>x.event.seq),range=(a,b)=>Array.from({length:b-a+1},(_,i)=>a+i)
+async function reading(t,n){
+  const a=dsh('a',{sessions:[row(1)],spaces:[space('wa',1)]}),b=dsh('b',{sessions:[row(2)],spaces:[space('wb',2)]}),c=talk(n)
+  c.attach(b)
+  const s=setup(t,{local:a,others:[[B,b]]})
+  await s.ready()
+  const open=(address={kind:'session',sessionId:id(2)})=>s.connection.rpc.open('/api','session/follow',{args:{request:{address,activate:true,...usual}}},new AbortController().signal)
+  return {...s,a,b,c,open,first:async address=>{for await(const f of open(address))return f}}
+}
+test('after a lost connection a conversation gets what it missed and keeps what it had',async t=>{
+  const s=await reading(t,400)
+  assert.deepEqual(seqs(await s.first()),range(0,399),'nothing on the page yet: the usual page')
+  assert.deepEqual(s.c.asked.splice(0),[['open',500,usual.turnWindow]])
+  s.view.window={[id(2)]:s.c.window(40,299)}
+  let f=await s.first()
+  assert.deepEqual(seqs(f),range(40,399));assert.equal(f.hasMore,true);assert.equal(f.cursor,399)
+  const [open,...pages]=s.c.asked.splice(0)
+  assert.deepEqual(open,['open',1,undefined]);assert.equal(pages.length,1,'one more request is enough')
+  assert(pages[0][2]<60,'and it does not ask for much more than what is missing')
+  s.view.window={[id(2)]:s.c.window(0,399)}
+  f=await s.first()
+  assert.deepEqual(seqs(f),range(0,399));assert.equal(f.hasMore,false)
+  assert.deepEqual(s.c.asked.splice(0),[['open',1,undefined]],'nothing was missed')
+  // Words of a running reply have numbers in between, and a reply that was not finished yet leaves a gap.
+  const w=s.c.window(100,390)
+  w.entries.splice(280,1);w.entries.push({type:'transient',event:{type:'assistant/live-chunk',seq:390.5}})
+  s.view.window={[id(2)]:w}
+  assert.deepEqual(seqs(await s.first()),range(100,399))
+  s.view.window={[id(2)]:s.c.window(200,390)}
+  s.c.asked.length=0
+  assert.deepEqual(seqs(await s.first({kind:'subagent',parentSessionId:id(2),childSessionId:id(2),mode:'x'})),range(200,399),'the same for a subagent')
+  assert.equal(s.c.asked[0][1],1)
+  for await(const f of s.connection.rpc.open('/api','session/follow',{args:{request:{address:{kind:'session',sessionId:id(1)},...usual}}},new AbortController().signal)){assert.equal(f.by,'a','sessions of this computer are left alone');break}
+})
+test('what does not fit together is loaded again as before',async t=>{
+  const s=await reading(t,120),again=async why=>{
+    s.c.asked.length=0
+    const f=await s.first()
+    assert.deepEqual(s.c.asked.at(-1),['open',500,usual.turnWindow],why)
+    assert.deepEqual(f.records,s.c.log,why)
+  }
+  s.view.window={[id(2)]:s.c.window(20,99)}
+  // The device crashed before it had stored everything, and went on from there.
+  for(let i=95;i<120;i++)s.c.log[i]=s.c.event(i,{after:'crash'})
+  await again('other events under the same numbers')
+  s.view.window={[id(2)]:s.c.window(20,110)}
+  s.c.log.length=100
+  await again('the device has less than the page')
+  s.view.window={[id(2)]:s.c.window(20,60)}
+  s.b.answers['session/page']=async()=>({ok:false,error:{code:'x',message:'x'}})
+  await again('no page')
+})
+test('after a long time away only the last page is loaded',async t=>{
+  const s=await reading(t,3000)
+  s.view.window={[id(2)]:s.c.window(0,199)}
+  const f=await s.first()
+  assert.equal(f.cursor,2999);assert.equal(f.records.at(-1).event.seq,2999);assert(f.records[0].event.seq>1900);assert.equal(f.hasMore,true)
+  assert.deepEqual(s.c.asked,[['open',1,undefined],['open',500,usual.turnWindow]],'without trying to fill the gap')
+})
+test('a line that breaks again and again is not taken for a broken conversation',async t=>{
+  const s=await reading(t,200),page=s.b.answers['session/page']
+  s.view.window={[id(2)]:s.c.window(10,99)}
+  let left=2
+  s.b.answers['session/page']=async x=>{if(left-->0){s.b.blink();throw Error('unreachable')}return page(x)}
+  assert.deepEqual(seqs(await s.first()),range(10,199))
+  // It does end when the device is removed.
+  s.b.answers['session/page']=async()=>{throw Error('unreachable')}
+  const end=s.first().then(()=>'opened',e=>e.dshRemoteStreamFailure?.kind)
+  s.set({hosts:[],lan:{members:[]}})
+  assert.equal(await end,'carrier')
+})
+test('the list of another device is compared, not loaded again',async t=>{
+  const a=dsh('a',{sessions:[row(1)],spaces:[space('wa',1)]}),b=dsh('b',{sessions:[row(2),row(3),row(4)],spaces:[space('wb',2,3,4)]}),answers=[]
+  b.compare=known=>{const c=sessionChanges(b.sessions,known);answers.push([c.items.map(x=>x.sessionId),c.gone]);return c}
+  const s=setup(t,{local:a,others:[[B,b]]}),listed=async()=>(await s.call('session/list',{_request:{}})).value.items.map(x=>x.sessionId+(x.running?'!':''))
+  await s.ready()
+  await until('first list',()=>answers.length>0);assert.deepEqual(answers[0],[[id(2),id(3),id(4)],[]]);assert(!b.calls.includes('session/list'))
+  b.push('$events',{type:'emit',event:'api-session/status',args:[id(3),true]})
+  await until('running',()=>s.events('api-session/status').length>0)
+  // While the line is down, that session stops, one is new and one is deleted.
+  answers.length=0
+  b.sessions=[row(2),row(3),row(5)]
+  b.blink()
+  await until('back',()=>answers.length>0)
+  assert.deepEqual(answers[0],[[id(3),id(5)],[id(4)]],'what changed on this page alone is compared too')
+  await until('same',async()=>JSON.stringify(await listed())===JSON.stringify([id(1),id(2),id(3),id(5)]))
+  answers.length=0;await listed();await until('asked',()=>answers.length>0);assert.deepEqual(answers[0],[[],[]])
+  b.compare=()=>({problem:'x'});b.sessions=[row(2)]
+  await until('the whole list instead',async()=>(await listed()).length===2)
+})
 test('search asks every device and takes turns',async t=>{
   const a=dsh('a',{sessions:[row(1)],spaces:[space('wa',1)]}),b=dsh('b',{sessions:[row(2),row(3)],spaces:[space('wb',2,3)]})
   const s=setup(t,{local:a,others:[[B,b]]})
@@ -348,6 +458,17 @@ test('requests, streams, attachments and pictures reach the other device, but no
   await assert.rejects(send('/api/dsh-link.mux?to='+to,{upgrade:true,headers:{'x-dsh-link':'1'}}))
   b.stop();await until('gone',()=>!a.hosts())
   assert.equal((await send(rpc+'session/list',{method:'POST',body:'{}'})).status,502)
+})
+test('the list of changes comes through the tunnel, and an older DSLINK is noticed',async t=>{
+  const port=freePort(),items=[row(1),row(2)]
+  const a=await device(t,'laptop',{port}),b=await device(t,'studio',{port,sessions:items}),old=await device(t,'old',{port})
+  a.lan.serve(true)
+  await until('serving',()=>a.lan.port()&&a.lan.status().pairing?.code)
+  for(const d of [b,old])await d.lan.join('127.0.0.1:'+a.lan.port(),a.lan.status().pairing.code)
+  await until('devices',()=>a.link.status().hosts.length===2)
+  const all=await a.link.sessions(b.me.id,{});assert.deepEqual(all.items,items)
+  assert.deepEqual(await a.link.sessions(b.me.id,all.stamps),{items:[],stamps:{},gone:[]})
+  await assert.rejects(a.link.sessions(old.me.id,{}),/incompatible/)
 })
 test('the DSH version comes from the running program',()=>{
   const dir=mkdtempSync(join(tmpdir(),'dslink-version-'))

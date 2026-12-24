@@ -1,7 +1,7 @@
 import {cleanLine,isPlainObject,truncateChars} from './text.js'
 const label=(x,fallback)=>typeof x==='string'&&cleanLine(x)?truncateChars(cleanLine(x),160):fallback
 import http from 'node:http'
-import {randomBytes} from 'node:crypto'
+import {createHash,randomBytes} from 'node:crypto'
 
 // Only return sidebar metadata. No model credentials, conversations, file contents or config.
 export function catalogRows(workspaces, archived, items) {
@@ -15,8 +15,22 @@ export function catalogRows(workspaces, archived, items) {
   }))
 }
 
+// Tells other devices that this one can answer with changes only.
+export const CHANGES='sessions.changes.v1'
+// What another device does not have yet. `known` is what it was told before: {session id: stamp}.
+export function sessionChanges(items,known){
+  const seen=isPlainObject(known)?known:{},stamps={},now=new Set(items.map(s=>s.sessionId))
+  const changed=items.filter(s=>{
+    const stamp=createHash('sha256').update(JSON.stringify(s)).digest('base64url').slice(0,16)
+    if(Object.hasOwn(seen,s.sessionId)&&seen[s.sessionId]===stamp)return false
+    stamps[s.sessionId]=stamp
+    return true
+  })
+  return {items:changed,stamps,gone:Object.keys(seen).filter(id=>!now.has(id))}
+}
+
 // Same encrypted, fixed-destination tunnel as the Web client, without opening a browser.
-function ask(dial,op) {
+function ask(dial,op,fields) {
   const id=randomBytes(16).toString('hex')
   return new Promise((resolve,reject)=>{
     const req=http.request({path:'/api/dsh-link',method:'POST',headers:{
@@ -37,13 +51,18 @@ function ask(dial,op) {
       })
     })
     req.on('error',reject)
-    req.end(JSON.stringify({op}))
+    req.end(JSON.stringify({...fields,op}))
   })
 }
 export async function readCatalog(dial) {
   const {workspaces}=await ask(dial,'catalog')
   if(!Array.isArray(workspaces)||!workspaces.every(w=>isPlainObject(w)&&typeof w.id==='string'&&Array.isArray(w.sessions)))throw Error('incompatible')
   return workspaces
+}
+export async function readSessions(dial,known) {
+  const {items,stamps,gone}=await ask(dial,'sessions',{known})
+  if(!Array.isArray(items)||!isPlainObject(stamps)||!Array.isArray(gone)||!items.every(s=>typeof s?.sessionId==='string'))throw Error('incompatible')
+  return {items,stamps,gone}
 }
 // Which versions the other device runs, and what else it understands. DSLINK before 0.6 does not say.
 export async function readAbout(dial) {

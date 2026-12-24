@@ -11,7 +11,7 @@ import assert from 'node:assert/strict'
 import {loadIdentity} from '../plugin/identity.js'
 import {createLink} from '../plugin/link.js'
 import {createLan} from '../plugin/lan.js'
-import {readCatalog} from '../plugin/catalog.js'
+import {readCatalog,sessionChanges} from '../plugin/catalog.js'
 import {PREVIEW,previewHost,previewSettings,previewViewer} from '../plugin/preview.js'
 const loopback=()=>[{family:'IPv4',address:'127.0.0.1',netmask:'255.0.0.0',cidr:'127.0.0.1/8'}]
 export async function until(what,check,seconds=15){
@@ -20,7 +20,7 @@ export async function until(what,check,seconds=15){
 }
 export const freePort=()=>randomInt(20000,45000)
 export const SESSION='session-00000000-0000-0000-0000-000000000001',PAGE='http://127.0.0.1:9'
-export async function device(t,name,{port,dir,lan=true,graceMs,deaf,limits,capabilities=[PREVIEW],hasSession=async id=>id===SESSION}={}){
+export async function device(t,name,{port,dir,lan=true,graceMs,deaf,limits,capabilities=[PREVIEW],sessions,hasSession=async id=>id===SESSION}={}){
   if(!dir){dir=mkdtempSync(join(tmpdir(),'dslink-device-'));t.after(()=>rmSync(dir,{recursive:true,force:true}))}
   const me=loadIdentity(dir),seen=[],pinned=[]
   const web=http.createServer((req,res)=>{
@@ -30,7 +30,7 @@ export async function device(t,name,{port,dir,lan=true,graceMs,deaf,limits,capab
     if(req.url==='/big')return res.end(Buffer.alloc(9e6,name))
     let body=''
     req.on('data',b=>{body+=b}).on('end',()=>res.end(req.url!=='/api/dsh-link'?name+':'+body:
-      JSON.stringify(JSON.parse(body).op==='about'?{dsh:'1',dslink:'1',capabilities}:{workspaces:[{id:'w',title:name+' SECRET-TITLE',path:'/'+name,sessions:[]}]})))
+      JSON.stringify(sessions&&JSON.parse(body).op==='sessions'?sessionChanges(sessions,JSON.parse(body).known):JSON.parse(body).op==='about'?{dsh:'1',dslink:'1',capabilities}:{workspaces:[{id:'w',title:name+' SECRET-TITLE',path:'/'+name,sessions:[]}]})))
   })
   web.on('upgrade',(req,s)=>{
     if(!link.source(req.headers['x-dsh-link']))return s.destroy()

@@ -9,7 +9,7 @@ import {validKey} from '../server/relay.js'
    here runs after this DSH's own login check. A device that is itself visiting is always refused,
    so nobody can use this computer to reach a third one. */
 
-// Both sides speak DSH's internal protocol, so the page only does this between equal DSH versions.
+// Both sides speak DSH's internal protocol, so the page only does this between DSH versions that share it.
 export function dshVersion(entry=process.argv[1]){
   try{
     for(let dir=dirname(realpathSync(entry));;dir=dirname(dir)){

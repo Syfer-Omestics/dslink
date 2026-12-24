@@ -2,8 +2,8 @@
    Every call and stream of the page passes connection.rpc, so it is wrapped once, here: whatever names a
    session or workspace of another device goes to that device, everything else stays local, and the few
    streams that describe all sessions at once are merged.
-   This speaks DSH's internal protocol, so only devices with the same DSH version are handled this way.
-   All others keep the separate window. */
+   This speaks DSH's internal protocol, so only devices whose DSH is known to speak the same one are
+   handled this way. All others keep the separate window. */
 window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
   const parentOrigin=location.protocol==='dsh-app:'?'dsh-app://app':location.origin
   async function api(op='status',fields){
@@ -123,6 +123,11 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
       reset(){const s=socket;if(s){drop(s);s.close()}},
       close(){closed=true;const s=socket;if(s){drop(s);s.close()}}}
   }
+
+  // DSH versions that were compared and tested to speak the same protocol. A version is only equal to itself
+  // until it is added here.
+  const ALIKE=[['0.3.0-rc.4','0.3.0-rc.5']]
+  const alike=(a,b)=>!!a&&(a===b||ALIKE.some(x=>x.includes(a)&&x.includes(b)))
 
   const blank=()=>({items:[],archived:[],pinned:[]})
   const MERGED=['$events','session/control','workspace/follow','sessionStatus/follow']
@@ -259,7 +264,7 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
           while(!life.signal.aborted&&!present(d.id))await new Promise(ok=>{const stop=status.subscribe(()=>{stop();ok()});life.signal.addEventListener('abort',ok,{once:true})})
           if(!first&&!life.signal.aborted){
             const p=await api('peer',{to:d.id}).catch(()=>({}))
-            if(p.dsh&&(p.dsh!==status.get().dsh||able(p)!==k.preview))settle(k,p)
+            if(p.dsh&&(!alike(p.dsh,status.get().dsh)||able(p)!==k.preview))settle(k,p)
           }
           first=false
         }
@@ -359,13 +364,13 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
       k.d=undefined
       if(d){d.close();redraw()}
     }
-    // Same DSH on both sides: part of this page. Anything else: a window of its own.
+    // The same protocol on both sides: part of this page. Anything else: a window of its own.
     function settle(k,p){
       if(known.get(k.id)!==k)return
       const own=status.get().dsh
       if(!p.problem)k.preview=able(p)
       if(p.problem){k.note=p.problem;k.timer=setTimeout(probe,5000,k)}
-      else if(p.dsh&&p.dsh===own&&!apart){
+      else if(alike(p.dsh,own)&&!apart){
         k.note=undefined
         if(k.mode!=='native'){k.mode='native';k.d=device(k);note('native',k.name)}
       }else{

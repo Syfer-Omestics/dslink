@@ -72,7 +72,7 @@ Projects of other computers appear in the workspace list with the device name be
 
 The 远程设备 (remote devices) section shows the state of each device. The folder icon beside it adds a directory of another computer.
 
-- **Versions have to match.** Projects join the workspace list when both computers run the same DSH version. Otherwise they are listed under 远程设备 and open in a window of their own, with everything still available.
+- **Versions have to match.** Projects join the workspace list when both computers run the same DSH version. 0.3.0-rc.4 and 0.3.0-rc.5 also work together. Otherwise they are listed under 远程设备 and open in a window of their own, with everything still available.
 - **Lost connections recover.** Projects are marked （离线） (offline) meanwhile. Remote tasks keep running, the page continues where it was once connected again, and pending approvals come back. Local sessions are not affected.
 - **Some things belong to one computer.** Settings, plugins and automations are always those of the computer you are using. Remote files cannot be opened with local apps. View them in the file panel instead.
 

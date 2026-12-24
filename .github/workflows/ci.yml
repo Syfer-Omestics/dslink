@@ -15,8 +15,9 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        dsh: [0.3.0-rc.4]
+        dsh: [0.3.0-rc.5]
         include:
+          - {os: ubuntu-latest, dsh: 0.3.0-rc.4}
           - {os: ubuntu-latest, dsh: next}
     runs-on: ${{ matrix.os }}
     steps:
@@ -44,7 +45,7 @@ jobs:
           test -z "$(sudo dslink list)"
       - name: Add a cloud workspace
         run: sudo bash install.sh --workspace
-      - run: npm install -g --ignore-scripts pnpm@11.28.5 @deepseek-ai/dsh@0.3.0-rc.4
+      - run: npm install -g --ignore-scripts pnpm@11.28.5 @deepseek-ai/dsh@0.3.0-rc.5
       - run: node test/smoke.mjs "$(sudo dslink address 2>/dev/null | sed 's/^[^:]*:/127.0.0.1:/')"
       - name: The model key stays private, even where /home has default ACLs
         run: |

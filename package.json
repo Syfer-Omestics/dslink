@@ -19,6 +19,6 @@
     "bundle": { "patch": "./cordis.patch.yml" },
     "client": { "platform": "web" }
   },
-  "engines": { "dsh": ">=0.3.0-rc.4 <0.4.0", "node": ">=24" },
+  "engines": { "dsh": ">=0.3.0-rc.4 <0.4.0-0", "node": ">=24" },
   "scripts": { "test": "node --test test/*.test.mjs" }
 }

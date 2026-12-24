@@ -166,7 +166,7 @@ test('a removed device disappears at once',async t=>{
   s.view.screen=id(2);s.set({hosts:[],lan:{members:[]}});await sleep(20)
   assert.deepEqual(s.order(),['wa'])
 })
-test('only equal DSH versions are merged, also after an upgrade in between',async t=>{
+test('only matching DSH versions are merged, also after an upgrade in between',async t=>{
   const a=dsh('a',{spaces:[space('wa')]}),b=dsh('b',{sessions:[row(2)],spaces:[space('wb',2)]})
   const s=setup(t,{local:a,others:[[B,b]]})
   s.view.versions[B]='2';await s.call('session/list',{_request:{}})
@@ -178,6 +178,23 @@ test('only equal DSH versions are merged, also after an upgrade in between',asyn
   s.view.versions[B]='3';b.cut();b.down=false
   await until('window again',()=>s.native.list()[0].mode==='window'&&!s.order().includes('wb · b'))
 })
+for(const [mine,theirs] of [['0.3.0-rc.4','0.3.0-rc.5'],['0.3.0-rc.5','0.3.0-rc.4']])
+  test(`DSH ${mine} merges ${theirs}, and still sets an unknown version apart`,async t=>{
+    const a=dsh('a',{spaces:[space('wa')]}),b=dsh('b',{sessions:[row(2)],spaces:[space('wb',2)]})
+    const s=setup(t,{local:a,others:[[B,b]],version:mine})
+    s.view.versions[B]=theirs
+    await s.ready();await until('merged',()=>s.order().includes('wb · b'))
+    assert.equal(s.native.list()[0].note,undefined)
+    // The other computer is updated to the version of this one. Nothing on screen has to change.
+    const streams=()=>b.calls.filter(x=>x==='$events stream').length,before=streams()
+    s.view.versions[B]=mine;b.cut();b.down=false
+    await until('connected again',()=>streams()>before)
+    assert.equal(s.native.list()[0].mode,'native')
+    assert(s.order().includes('wb · b'))
+    s.view.versions[B]='0.3.0-rc.6';b.cut();b.down=false
+    await until('window',()=>s.native.list()[0].mode==='window'&&!s.order().includes('wb · b'))
+    assert.match(s.native.list()[0].note,/0\.3\.0-rc\.6/)
+  })
 test('workspaces of several computers can be mixed, and each keeps its own order',async t=>{
   const a=dsh('a',{spaces:[space('a1'),space('a2')]}),b=dsh('b',{spaces:[space('b1'),space('b2')]})
   const s=setup(t,{local:a,others:[[B,b]]})

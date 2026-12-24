@@ -85,6 +85,7 @@ fetch('/_link',{method:'POST',headers:{'x-ticket':key}}).then(r=>{if(r.ok)locati
   authority=rand().slice(0,20)+'.localhost:'+server.address().port
   origin='http://'+authority
   return {
+    port:server.address().port,
     link(){const key=rand();tickets.set(key,Date.now()+60000);return origin+'/_link#'+key},
     close(){clearInterval(expire);server.close();for(const s of sockets)s.destroy()}
   }

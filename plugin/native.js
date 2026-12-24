@@ -103,7 +103,7 @@ export function createNative({connector}){
     })
     out.end()
   }
-  return {own,rpc,other,streams,
+  return {own,rpc,other,streams,homeOf:id=>homes.get(id),
     mount(ctx){
       ctx.effect(()=>ctx.connection.fetch.register({path:'/api/dsh-link-rpc',methods:['POST'],requestBody:'buffered',fetch:rpc}),'DSLINK: requests to other devices')
       ctx.effect(()=>ctx.webServer.registerUpgrade({path:'/api/dsh-link.mux',auth:'required',handler:streams}),'DSLINK: streams from other devices')

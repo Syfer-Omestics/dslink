@@ -76,6 +76,34 @@ The 远程设备 (remote devices) section shows the state of each device. The fo
 - **Lost connections recover.** Projects are marked （离线） (offline) meanwhile. Remote tasks keep running, the page continues where it was once connected again, and pending approvals come back. Local sessions are not affected.
 - **Some things belong to one computer.** Settings, plugins and automations are always those of the computer you are using. Remote files cannot be opened with local apps. View them in the file panel instead.
 
+## Previewing a remote dev server
+
+Start a dev server in a remote terminal, such as Vite on `http://localhost:5173`, and open it in the right sidebar of your own DSH, hot updates included. Both computers need DSLINK 0.7.
+
+1. On the computer with the dev server, open 设置 → DSLINK → 开发预览 and turn on 允许其他设备申请预览这台电脑 (let other devices ask for previews). It is off by default.
+2. On your computer, open a session of that machine, choose 远程预览 in the right sidebar and enter the port, or paste the address from the terminal. `localhost` links in a chat have the same entry in their context menu.
+3. DSH on the other computer asks for confirmation. Choose 仅本次允许 (allow once). If nobody will be there, pick the device and allow a port in advance on the same settings page. That lasts 24 hours. The first 8 characters of the safety code follow each name, to tell devices with the same name apart.
+
+Both computers can use port 5173 at the same time. The tab names the computer whose page you see.
+
+- **You allow a whole port.** The other device can open everything served on it, including whatever runs there later, and no other port.
+- **It ends whenever you like.** A permission lasts an hour at most. Closing the tab, reloading DSH or losing the connection ends it, and so does a server that sends no page within a minute or a page that refuses to be embedded. The dev server keeps running.
+- **No logins.** Cookies and credentials are not passed on, so sites that need a login cannot be previewed yet.
+- **Not supported yet:** HTTPS, servers that only listen on IPv6 (start Vite with `--host 127.0.0.1`), new windows, and pages that refuse to be embedded.
+- Use Chrome, Edge or DSH Desktop. Safari and Firefox have not been tested.
+
+On a machine without a screen, write the rules to `~/.dsh-link/preview.json`. They apply within 5 seconds and do not expire:
+
+```json
+{"serve": true, "rules": [{"device": "id of the computer that will show the page", "port": 5173}]}
+```
+
+Run this on the computer that will show the page to get its id:
+
+```sh
+openssl pkey -in ~/.dsh-link/identity.pem -pubout -outform DER | shasum -a 256 | cut -c1-40
+```
+
 ## Optional: a cloud workspace
 
 To keep tasks running while your computers are off, run another DSH on the server as an always-on device:
@@ -104,6 +132,8 @@ Run the install command again to upgrade. Devices, data and an existing cloud wo
 - `--join ADDRESS --name gpu-01` adds this machine to an existing hub as a workspace host. It needs no public IP.
 - `--uninstall` removes the program and keeps your data. Add `--purge` to delete the data too.
 
+**Upgrading from 0.6**: upgrade one computer at a time. The relay needs no upgrade. Remote previews need 0.7 on both computers, everything else works as before. To do without them, turn off both switches under 设置 → DSLINK → 开发预览. Sessions, terminals and pairings are not affected.
+
 **Upgrading from 0.5**: upgrade one computer at a time. Old and new versions can connect to each other. Projects join the workspace list once both sides run 0.6, and open in a window of their own until then. The internet relay needs no upgrade. For a cloud workspace, run the install command again.
 
 **Upgrading from 0.4**: since 0.5, devices only talk end-to-end encrypted and never fall back, so upgrade the plugin on every computer and the cloud workspace.
@@ -123,14 +153,15 @@ DSLINK is meant for one person or a small group who trust each other.
 - On the internet, a device remembers the other's key at first contact and refuses a changed one. Only comparing the safety codes reveals a server that lied from the very start. Devices paired on a local network have already verified each other.
 - Workspace hosts installed with `--workspace` or `--join` accept every device registered on their hub, so the hub's administrator can give new devices access to them. They run as the unprivileged user `dshlab`.
 - Remote sessions are shown inside the page of your own DSH, but only as sessions. This computer accepts the other side's own sessions, workspaces and questions. Anything else it sends is ignored, such as posing as a local session, changing settings or loading code into the page.
+- Remote previews are off by default and forward allowed ports only. Unless a port was allowed in advance, somebody at that computer confirms every preview. The page runs on an address of its own and cannot read DSH or its login. Its scripts run on the computer that shows the page and may use the network, so preview only projects you trust.
 - A key registered on the server can only reach the relay. It cannot open a shell or forward ports.
 
 Please report vulnerabilities through [GitHub security advisories](https://github.com/Syfer-Omestics/dslink/security/advisories/new).
 
 ## Development plans
 
-In 0.6.0, `localhost` in the sidebar browser still points to the computer running the browser. A dev server started in a remote terminal runs on the project host.
+`localhost` in the sidebar browser always points to the computer running the browser. Use a remote preview for a dev server on another computer.
 
-The [product principles](docs/product.md) and proposed designs for [0.7.0 remote preview](docs/0.7.0.md) and [0.8.0 SSH hosts](docs/0.8.0.md) are in Chinese. See [Releases](https://github.com/Syfer-Omestics/dslink/releases) for shipped features.
+The [product principles](docs/product.md), the design and measurements of [0.7.0 remote preview](docs/0.7.0.md) and the proposed design for [0.8.0 SSH hosts](docs/0.8.0.md) are in Chinese. See [Releases](https://github.com/Syfer-Omestics/dslink/releases) for shipped features.
 
 [MIT](LICENSE) · [Third-party code](THIRD_PARTY.md)

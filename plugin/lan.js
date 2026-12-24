@@ -333,6 +333,7 @@ export function createLan({dir,me,name,port=LAN_PORT,interfaces=lanInterfaces,ch
   return {
     trusts,routes,
     name:id=>state.members[id]?.name,
+    port:()=>local?.port,
     serve(on){
       notice='';yielded=0
       state.serve=!!on

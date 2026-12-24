@@ -8,7 +8,7 @@ import {acceptTunnel,dialTunnel,fail} from './tunnel.js'
 /* Every other device, however it is reached. A route is one way to a device: through a local server
    or through the server on the internet. Routes with the same device id become one entry, requests
    take the best route that works, and each route carries its own end-to-end tunnel. */
-export function createLink({me,localPort,onLeave=()=>{},savePins=()=>{},graceMs=30000}){
+export function createLink({me,localPort,onLeave=()=>{},savePins=()=>{},graceMs=30000,preview}){
   const tunnels=new Map(),problems=new Map(),conflicts=new Map(),views=new Map(),absent=new Map()
   const accepted=new Set(),inbound=new Map()
   let cloud,lan,allow=[],pins={},sharing=false
@@ -64,19 +64,20 @@ export function createLink({me,localPort,onLeave=()=>{},savePins=()=>{},graceMs=
     }
     return t
   }
-  // One byte stream to the other device's DSH. The id lets that DSH recognise the request.
-  async function dial(to,id){
+  // The best connection that works, handed to `use`.
+  async function reach(to,use){
     const routes=find(to)?.routes||[]
     let error=fail('设备离线或尚未授权','offline')
-    for(const route of routes)try{
-      const session=await tunnel(route)
-      const stream=session.request({':method':'POST',':path':'/'+id},{endStream:false})
-      stream.on('error',()=>{})
-      stream.setNoDelay=stream.setKeepAlive=()=>stream
-      return stream
-    }catch(e){error=e}
+    for(const route of routes)try{return use(await tunnel(route),route)}catch(e){error=e}
     throw error
   }
+  // One byte stream to the other device's DSH. The id lets that DSH recognise the request.
+  const dial=(to,id)=>reach(to,session=>{
+    const stream=session.request({':method':'POST',':path':'/'+id},{endStream:false})
+    stream.on('error',()=>{})
+    stream.setNoDelay=stream.setKeepAlive=()=>stream
+    return stream
+  })
   // http.request takes its connection through a callback when it is not ready yet.
   const connector=to=>id=>(_,done)=>{dial(to,id).then(s=>done(null,s),done)}
 
@@ -98,8 +99,10 @@ export function createLink({me,localPort,onLeave=()=>{},savePins=()=>{},graceMs=
     accepted.add(visitor)
     session.on('close',()=>{accepted.delete(visitor);release(visitor)})
     session.on('stream',(stream,headers)=>{
-      const key=String(headers[':path']).slice(1)
+      const path=String(headers[':path']),key=path.slice(1)
       stream.on('error',()=>{})
+      // Development previews have permissions of their own and never reach this DSH.
+      if(preview&&path.startsWith('/preview/'))return preview(visitor,path,stream,headers)
       if(!/^[0-9a-f]{32}$/.test(key)||inbound.has(key))return stream.destroy()
       inbound.set(key,visitor)
       stream.respond({':status':200})
@@ -110,6 +113,7 @@ export function createLink({me,localPort,onLeave=()=>{},savePins=()=>{},graceMs=
       stream.pipe(local).pipe(stream)
     })
   })
+  const nameOf=v=>v.kind==='lan'?lan?.name(v.id)||v.from:v.from
   const settle=id=>{if(![...inbound.values()].some(v=>v.id===id))onLeave(id)}
   function release(visitor){
     let had=false
@@ -159,11 +163,22 @@ export function createLink({me,localPort,onLeave=()=>{},savePins=()=>{},graceMs=
           changed:d.routes.map(r=>r.kind==='cloud'&&conflicts.get(r.name)).filter(Boolean).map(safetyCode)[0]})),
         changed:Object.fromEntries([...conflicts].map(([name,id])=>[name,safetyCode(id)])),
         error:cloud?.error()||'',sharing,allow,
-        active:[...new Set([...inbound.values()].map(v=>v.kind==='lan'?lan?.name(v.id)||v.from:v.from))],
+        active:[...new Set([...inbound.values()].map(nameOf))],
         opened:[...views.keys()]
       }
     },
     source:key=>inbound.get(key)?.id,
+    visitorName:nameOf,
+    // The devices that may come in, for permissions given before they ask.
+    callers(){
+      const list=new Map((lan?.status().members||[]).map(m=>[m.id,m.name]))
+      for(const name of allow)if(pins[name]&&!list.has(pins[name]))list.set(pins[name],name)
+      return [...list].map(([id,name])=>({id,name,code:safetyCode(id)}))
+    },
+    // One connection to a device. Whoever takes it stays on it: a later, better route is not used by itself.
+    hold:to=>reach(to,(session,route)=>({session,via:route.kind})),
+    // Ports of this computer that DSLINK itself listens on.
+    async ports(){return [lan?.port(),...await Promise.all([...views.values()].map(v=>v.then(x=>x.port,()=>{})))].filter(Boolean)},
     updateAllow(ids){
       if(!validAllow(ids)||JSON.stringify(ids)===JSON.stringify(allow))return
       // Ticking a device pins the identity whose code was on screen.

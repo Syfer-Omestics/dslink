@@ -45,8 +45,9 @@ export async function readCatalog(dial) {
   if(!Array.isArray(workspaces)||!workspaces.every(w=>isPlainObject(w)&&typeof w.id==='string'&&Array.isArray(w.sessions)))throw Error('incompatible')
   return workspaces
 }
-// Which versions the other device runs. DSLINK before 0.6 does not say.
+// Which versions the other device runs, and what else it understands. DSLINK before 0.6 does not say.
 export async function readAbout(dial) {
   const about=await ask(dial,'about'),version=x=>typeof x==='string'&&x.length<60?cleanLine(x):undefined
-  return {dsh:version(about.dsh),dslink:version(about.dslink)}
+  const capabilities=(Array.isArray(about.capabilities)?about.capabilities:[]).filter(x=>typeof x==='string'&&x.length<60).slice(0,50)
+  return {dsh:version(about.dsh),dslink:version(about.dslink),capabilities}
 }

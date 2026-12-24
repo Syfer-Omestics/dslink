@@ -3,7 +3,7 @@ window.__ModuleLoader__.load({id:'dsh-dslink',chunk:'client.ui.js',factory:requi
   const R=require('react'),h=R.createElement,{createPortal}=require('react-dom')
   const {useState:state,useEffect:effect,useRef:ref,useSyncExternalStore:follow}=R
   const ns='dsh-link/v2'
-  let native,status,api,services
+  let native,status,api,services,preview
   // Sessions of other devices inside this page. Without it every device opens in a window of its own.
   const none=[]
   const useNative=()=>follow(native?native.subscribe:()=>()=>{},native?native.list:()=>none)
@@ -252,7 +252,7 @@ window.__ModuleLoader__.load({id:'dsh-dslink',chunk:'client.ui.js',factory:requi
         h('span',{className:'dl-text',title:target.pathLabel},target.title||target.path),lost?h('small',{className:'dl-msg',role:'status'},'连接中断，正在重新连接…'):transfer&&h('small',{title:transfer,role:'status'},transfer),
         h('input',{type:'file',hidden:true,ref:picker,onChange:chooseFile}),
         done===target.seq&&h('button',{style:{fontSize:13},disabled:transfer==='上传中…',title:'从本机上传到当前远程项目根目录，最多 8 MiB',onClick:()=>{pinned.current=target;picker.current.click()}},icon('upload',15),'上传到项目'),
-        h('small',{title:'内容只在两台设备上解密'},(target.via==='lan'?'局域网':'公网中转')+' · 端到端加密'),action('返回本机','close',close)),
+        h('small',{title:'内容只在两台设备上解密。单独的窗口不支持远程预览，两台电脑的 DSH 版本一致时才能使用'},(target.via==='lan'?'局域网':'公网中转')+' · 端到端加密'),action('返回本机','close',close)),
       url&&h('iframe',{ref:frame,title:'远程工作区 · '+target.name,src:url,referrerPolicy:'no-referrer',sandbox:'allow-scripts allow-same-origin allow-forms allow-downloads'}),
       (error||done!==target.seq)&&h('div',{className:'dl-mask'},error||'正在打开远程工作区…',
         h('button',{className:'dl-button',onClick:close},'返回本机'))),document.body)
@@ -347,6 +347,7 @@ window.__ModuleLoader__.load({id:'dsh-dslink',chunk:'client.ui.js',factory:requi
       h(Logo,{full:true,width:156}),
       notice&&h('div',{role:'status',className:notice==='已复制'?undefined:'dl-msg'},notice),
       info.lan&&h(Lan,{lan:info.lan,act,busy}),
+      preview&&info.preview&&h(preview.Settings,{info:info.preview,act,busy,card,line,soft,field}),
       h('div',{style:card},
         h('div',{style:line},h('strong',null,'公网服务端'),h('span',{role:'status',style:{color:info.self?'#119270':'inherit'}},'● '+status)),
         h('div',{style:soft},'设备不在同一网络时，经自己的服务器互连。服务器只转发密文，看不到内容，也不保存会话。'),
@@ -516,7 +517,7 @@ window.__ModuleLoader__.load({id:'dsh-dslink',chunk:'client.ui.js',factory:requi
       (!wide||!mount||data.sharing)&&h('div',{className:'dl'},h('button',{onClick:()=>show('manage'),title:'连接与共享','aria-label':wide?undefined:'连接与共享',className:'dl-row'},h(Logo,null),wide&&(data.sharing?'正在共享本机':'远程设备'))))
   }
   return {show(ctx,shared){
-    ({native,status,api}=shared)
+    ({native,status,api,preview}=shared)
     services=name=>ctx.get(name)
     if(shared.parent){
       ctx.effect(()=>remote(ctx,shared.parent),'dsh-link: embedded workspace')

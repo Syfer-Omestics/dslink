@@ -259,7 +259,7 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
           while(!life.signal.aborted&&!present(d.id))await new Promise(ok=>{const stop=status.subscribe(()=>{stop();ok()});life.signal.addEventListener('abort',ok,{once:true})})
           if(!first&&!life.signal.aborted){
             const p=await api('peer',{to:d.id}).catch(()=>({}))
-            if(p.dsh&&p.dsh!==status.get().dsh)settle(k,p)
+            if(p.dsh&&(p.dsh!==status.get().dsh||able(p)!==k.preview))settle(k,p)
           }
           first=false
         }
@@ -346,9 +346,11 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
       }
       return d
     }
+    // Whether it can show its development pages here.
+    const able=p=>!!p.capabilities?.includes('preview.http.v1')
     const present=id=>!!status.get().hosts?.some(h=>h.id===id)
     function publish(){
-      snapshot=[...known.values()].map(k=>({id:k.id,name:k.name,via:k.via,mode:k.mode,note:k.note,offline:k.mode==='native'?k.d.offline:!present(k.id)}))
+      snapshot=[...known.values()].map(k=>({id:k.id,name:k.name,via:k.via,mode:k.mode,note:k.note,preview:k.preview===true,offline:k.mode==='native'?k.d.offline:!present(k.id)}))
       for(const f of watchers)f()
     }
     function remove(k){
@@ -361,6 +363,7 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
     function settle(k,p){
       if(known.get(k.id)!==k)return
       const own=status.get().dsh
+      if(!p.problem)k.preview=able(p)
       if(p.problem){k.note=p.problem;k.timer=setTimeout(probe,5000,k)}
       else if(p.dsh&&p.dsh===own&&!apart){
         k.note=undefined
@@ -712,7 +715,10 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
     let native
     if(!parent)try{native=nativeSessions(ctx)}
     catch(e){console.error('[dslink] sessions of other devices open in a window of their own:',e)}
+    let preview
+    if(!parent)try{(preview=await require.async('./client.preview.js')).install(ctx,{native,status,api})}
+    catch(e){console.error('[dslink] development previews are not available:',e)}
     const {show}=await require.async('./client.ui.js')
-    show(ctx,{parent,native,status,api})
+    show(ctx,{parent,native,status,api,preview})
   }}
 }})

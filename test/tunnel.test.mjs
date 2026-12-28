@@ -15,11 +15,11 @@ import {device,until} from './devices.mjs'
 function hub(tamper=(m,to)=>m){
   const relay=createRelay(),log=[]
   return {log,relay,
-    attach(d,name,{role='owner',...settings}={}){
+    attach(d,name,{role='owner',label,...settings}={}){
       let peer,up,alive=true
       const start=hooks=>{
         up=uplink(m=>queueMicrotask(()=>{if(alive){log.push(m);peer.receive(m)}}),hooks)
-        peer=relay.join(name,role,m=>queueMicrotask(()=>{const x=alive&&tamper(m,name);if(x)up.receive(x)}),()=>{})
+        peer=relay.join(name,role,m=>queueMicrotask(()=>{const x=alive&&tamper(m,name);if(x)up.receive(x)}),()=>{},label)
         return {state:()=>up.state(),error:()=>'',publish:()=>up.publish(),open:to=>up.open(to),close(){alive=false;up.close();peer.leave()}}
       }
       d.link.useCloud(start,{allow:[],...settings})
@@ -124,6 +124,92 @@ test('the relay refuses channels that are not encrypted, and old versions get a 
   await until('old',()=>me.hosts()==='old')
   await assert.rejects(me.title('old'),/不支持端到端加密/)
   assert.match(me.link.status().hosts[0].problem,/升级/)
+})
+
+test('devices tell each other their names, over a server from before names',async t=>{
+  const [a,b]=await pair(t),h=hub(m=>{if(m.op==='list'){const {names,label,...old}=m;return old}return m}),laptop='dslink-0123456789ab',desk='dslink-ba9876543210'
+  t.after(()=>h.relay.close())
+  h.attach(a,laptop);h.attach(b,desk,{allow:[laptop],share:true})
+  await until('desk',()=>a.hosts()===desk)
+  assert.deepEqual(b.link.status().names,{},'nothing is claimed for a device that never connected')
+  await a.title(b.me.id)
+  await until('usual names',()=>a.hosts()==='b'&&b.link.status().names[laptop]==='a')
+  assert.deepEqual([a.link.status().self,a.link.status().called],[laptop,'a'])
+  // A new name arrives on the connection that is open, in both directions, and changes no permission.
+  await b.rename('工作室 Mac');await a.rename('  SECRET\nlaptop ')
+  await until('new names',()=>a.hosts()==='工作室 Mac'&&b.link.status().names[laptop]==='SECRET laptop')
+  assert.equal(await a.title(b.me.id),'b SECRET-TITLE')
+  assert.equal(h.log.filter(m=>m.op==='open').length,1)
+  assert.deepEqual([b.link.status().allow,b.pinned],[[laptop],[{[laptop]:a.me.id}]])
+  assert.deepEqual(b.link.callers().map(d=>[d.id,d.name]),[[a.me.id,'SECRET laptop']])
+  assert.equal(secretIn(h.log.filter(m=>m.op!=='publish')),false)
+  // Without a choice the usual name is back.
+  await b.rename('');await until('usual name',()=>a.hosts()==='b')
+  // What was learned is there after a restart, before any connection.
+  await b.rename('desk two');await until('last name',()=>a.hosts()==='desk two')
+  await a.book.settled();a.stop()
+  const again=await device(t,'a',{lan:false,dir:a.dir})
+  assert.equal(again.book.own(),'SECRET laptop')
+  h.attach(again,laptop,{pins:a.pinned[0]})
+  await until('desk under its name',()=>again.hosts()==='desk two')
+})
+
+test('a name given on the server stays until one is chosen, and older devices keep theirs',async t=>{
+  const [a,b]=await pair(t),old=await device(t,'old',{lan:false,nameless:true}),h=hub()
+  t.after(()=>h.relay.close())
+  h.attach(a,'laptop',{allow:['old'],share:true});h.attach(b,'gpu-01',{allow:['*'],share:true});h.attach(old,'old',{allow:['*'],share:true})
+  await until('both',()=>a.hosts()==='gpu-01,old')
+  await a.title(b.me.id)
+  assert.equal(b.link.status().called,'gpu-01')
+  await b.rename('gpu');await until('chosen',()=>a.hosts()==='gpu,old')
+  assert.equal(await a.title(old.me.id),'old SECRET-TITLE');assert.equal(await old.title(a.me.id),'a SECRET-TITLE')
+  assert.equal(await old.title(b.me.id),'b SECRET-TITLE')
+  assert.equal(old.hosts(),'gpu-01,laptop');assert.equal(a.hosts(),'gpu,old')
+  // The same name twice is told apart by the code.
+  await old.link.catalog(b.me.id)
+  const c=await device(t,'c',{lan:false})
+  h.attach(c,'dslink-cccccccccccc',{allow:['*'],share:true})
+  await until('three',()=>a.link.status().hosts.length===3)
+  await a.title(c.me.id);await c.rename('gpu')
+  await until('codes',()=>a.hosts()===['gpu · '+safetyCode(b.me.id).slice(0,4),'gpu · '+safetyCode(c.me.id).slice(0,4),'old'].sort().join())
+})
+
+test('a server with ids: names may repeat, are there before the first connection, and permissions follow the id',async t=>{
+  const [a,b,c]=await Promise.all(['Mac-sam','Mac-sam','Mac-sam'].map(n=>device(t,n,{lan:false}))),h=hub()
+  const [A,B,C]=['11111111-1111-4111-8111-111111111111','22222222-2222-4222-8222-222222222222','33333333-3333-4333-8333-333333333333']
+  const code=d=>safetyCode(d.me.id).slice(0,4)
+  t.after(()=>h.relay.close())
+  h.attach(a,A,{label:'dslink-0123456789ab'});h.attach(b,B,{label:'Mac-sam-'+code(b)});h.attach(c,C,{label:'gpu-01'})
+  await until('all',()=>b.link.status().clients.length===2&&b.link.status().names[C])
+  assert.deepEqual(b.link.status().names,{[A]:'Mac-sam',[C]:'gpu-01'},'a name given at registration stays, one made up here gives way')
+  assert.deepEqual([b.link.status().called,c.link.status().called],['Mac-sam','gpu-01'])
+  await c.rename('Mac-sam')
+  await until('three of a name',()=>b.link.status().names[C]==='Mac-sam')
+  // Only the one that was ticked gets in, whatever the others are called.
+  b.link.updateAllow([A]);b.link.share(true)
+  await until('a sees b, and which of the two it is',()=>a.hosts()==='Mac-sam · '+code(b))
+  assert.equal(await a.title(b.me.id),'Mac-sam SECRET-TITLE')
+  assert.equal(c.hosts(),'')
+  c.link.updateAllow([A]);c.link.share(true)
+  await until('told apart',()=>a.hosts()===['Mac-sam · '+code(b),'Mac-sam · '+code(c)].sort().join())
+  // Who was ticked keeps the name while away, and a new device of that name inherits nothing.
+  b.link.updateAllow([A,C]);await c.book.settled();c.stop()
+  await until('c away',()=>!b.link.status().clients.includes(C))
+  assert.deepEqual([b.link.status().allow,b.link.status().names[C]],[[A,C],'Mac-sam'])
+  const d=await device(t,'Mac-sam',{lan:false}),D='44444444-4444-4444-8444-444444444444'
+  h.attach(d,D,{label:'x'});await d.rename('Mac-sam')
+  await until('d',()=>b.link.status().names[D]==='Mac-sam')
+  assert.equal(d.hosts(),'')
+  await assert.rejects(d.title(B),/离线|授权/)
+})
+
+test('the name a device proves comes before what the server says',async t=>{
+  const [a,b]=await pair(t),h=hub(m=>m.op==='list'?{...m,names:{desk:'Trusted Mac',laptop:'x'}}:m)
+  t.after(()=>h.relay.close())
+  h.attach(a,'laptop');h.attach(b,'desk',{allow:['laptop'],share:true})
+  await until('the server is all there is',()=>a.hosts()==='Trusted Mac')
+  await b.rename('desk');await a.title(b.me.id)
+  await until('its own word',()=>a.hosts()==='desk')
 })
 
 test('one device reached both ways is one entry, preferring the local network',async t=>{

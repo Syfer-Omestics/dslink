@@ -11,6 +11,7 @@ import assert from 'node:assert/strict'
 import {loadIdentity} from '../plugin/identity.js'
 import {createLink} from '../plugin/link.js'
 import {createLan} from '../plugin/lan.js'
+import {nameBook} from '../plugin/names.js'
 import {readCatalog,sessionChanges} from '../plugin/catalog.js'
 import {PREVIEW,previewHost,previewSettings,previewViewer} from '../plugin/preview.js'
 const loopback=()=>[{family:'IPv4',address:'127.0.0.1',netmask:'255.0.0.0',cidr:'127.0.0.1/8'}]
@@ -20,7 +21,7 @@ export async function until(what,check,seconds=15){
 }
 export const freePort=()=>randomInt(20000,45000)
 export const SESSION='session-00000000-0000-0000-0000-000000000001',PAGE='http://127.0.0.1:9'
-export async function device(t,name,{port,dir,lan=true,graceMs,deaf,limits,capabilities=[PREVIEW],sessions,hasSession=async id=>id===SESSION}={}){
+export async function device(t,name,{port,dir,lan=true,graceMs,deaf,limits,capabilities=[PREVIEW],sessions,hasSession=async id=>id===SESSION,nameless}={}){
   if(!dir){dir=mkdtempSync(join(tmpdir(),'dslink-device-'));t.after(()=>rmSync(dir,{recursive:true,force:true}))}
   const me=loadIdentity(dir),seen=[],pinned=[]
   const web=http.createServer((req,res)=>{
@@ -29,7 +30,7 @@ export async function device(t,name,{port,dir,lan=true,graceMs,deaf,limits,capab
     if(!source)return res.writeHead(403).end()
     if(req.url==='/big')return res.end(Buffer.alloc(9e6,name))
     let body=''
-    req.on('data',b=>{body+=b}).on('end',()=>res.end(req.url!=='/api/dsh-link'?name+':'+body:
+    req.on('data',b=>{body+=b}).on('end',async()=>res.end(self.leave&&body.includes('"ssh.leave"')?JSON.stringify(await self.leave(source)):req.url!=='/api/dsh-link'?name+':'+body:
       JSON.stringify(sessions&&JSON.parse(body).op==='sessions'?sessionChanges(sessions,JSON.parse(body).known):JSON.parse(body).op==='about'?{dsh:'1',dslink:'1',capabilities}:{workspaces:[{id:'w',title:name+' SECRET-TITLE',path:'/'+name,sessions:[]}]})))
   })
   web.on('upgrade',(req,s)=>{
@@ -43,16 +44,18 @@ export async function device(t,name,{port,dir,lan=true,graceMs,deaf,limits,capab
   const settings=previewSettings(join(dir,'preview.json')),homes=new Map()
   const shows=previewHost({settings,hasSession,nameOf:v=>link.visitorName(v),ports:async()=>[web.address().port,...await link.ports()],limits})
   const views=previewViewer({hold:to=>link.hold(to),about:to=>link.about(to),homeOf:id=>homes.get(id),limits})
-  const link=createLink({me,localPort:()=>web.address().port,onLeave:id=>left.push(id),savePins:p=>pinned.push(p),graceMs,preview:shows.incoming})
+  // `nameless` is a device from before devices told each other their names.
+  const book=nameless?undefined:nameBook(join(dir,'names.json'),name)
+  const link=createLink({me,names:book,localPort:()=>web.address().port,onLeave:id=>left.push(id),savePins:p=>pinned.push(p),graceMs,preview:shows.incoming})
   let net
   if(lan){
-    net=createLan({dir,me,name,port,interfaces:deaf?()=>[]:loopback,changed:()=>link.changed(),incoming:link.incoming('lan')})
+    net=createLan({dir,me,name:book?.own()||name,port,interfaces:deaf?()=>[]:loopback,changed:()=>link.changed(),incoming:link.incoming('lan')})
     link.useLan(net)
   }
   let open=true
   const stop=()=>{if(open){open=false;views.stop();shows.close();link.close();web.closeAllConnections();web.close()}}
   t.after(stop)
-  return {name,dir,me,link,lan:net,seen,left,pinned,stop,settings,shows,views,homes,web:web.address().port,
+  const self={name,dir,me,link,book,async rename(to){const next=await book.rename(to);net?.rename(next);link.renamed()},lan:net,seen,left,pinned,stop,settings,shows,views,homes,web:web.address().port,
     hosts:()=>link.status().hosts.map(h=>h.name).sort().join(),
     title:async to=>(await link.catalog(to))[0].title,
     // What the embedded browser window would do, through the one-use link.
@@ -69,6 +72,7 @@ export async function device(t,name,{port,dir,lan=true,graceMs,deaf,limits,capab
       const cookie=login.headers['set-cookie'][0].split(';')[0]
       return (path,o={})=>call(path,{...o,headers:{cookie,...o.headers}})
     }}
+  return self
 }
 // Two devices in one local network, the second one with a page that `serve` answers.
 export async function neighbours(t,{a={},b={}}={}){

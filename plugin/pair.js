@@ -24,7 +24,7 @@ export function publicInfo(path,config){
   }catch{}
   return {address:config?.address||'',pinned:!!config?.hostKey,pub,managed:!!config&&!config.address&&!pub}
 }
-async function save(path,config){
+export async function save(path,config){
   const tmp=path+'.'+randomBytes(6).toString('hex')
   await writeFile(tmp,JSON.stringify(config,null,2),{mode:0o600,flag:'wx'})
   await rename(tmp,path)

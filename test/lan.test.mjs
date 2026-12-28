@@ -45,6 +45,23 @@ test('paired devices find the local server and see each other as workspaces',asy
   assert.equal(String(await new Promise(r=>socket.once('data',r))),'c echo ping')
 })
 
+test('a new name reaches every member, also one that was away',async t=>{
+  const port=freePort(),[a,b,c]=await Promise.all(['a','b','c'].map(n=>device(t,n,{port})))
+  await pair(a,b);await pair(a,c)
+  await Promise.all([sees(a,'b','c'),sees(b,'a','c'),sees(c,'a','b')])
+  c.stop();await sees(a,'b')
+  await b.rename('书房 Mac');await a.rename('desk')
+  await Promise.all([sees(a,'书房 Mac'),sees(b,'desk')])
+  assert.deepEqual([a.lan.status().name,b.lan.status().servers.map(s=>s.name)],['desk',['desk']])
+  assert.equal(await b.title(a.me.id),'a SECRET-TITLE','it is still the same device')
+  const again=await device(t,'c',{port,dir:c.dir})
+  await sees(again,'desk','书房 Mac')
+  const stranger=await device(t,'d',{port})
+  stranger.lan.find()
+  await until('nearby',()=>stranger.lan.status().nearby[0]?.name==='desk')
+  await a.rename('tower');await until('announced',()=>stranger.lan.status().nearby[0]?.name==='tower',4)
+})
+
 test('several local servers form one network without duplicates, and any of them can go away',async t=>{
   const port=freePort(),[a,b,c,d]=await Promise.all(['a','b','c','d'].map(n=>device(t,n,{port})))
   await pair(a,c);await pair(a,b);await pair(a,d)

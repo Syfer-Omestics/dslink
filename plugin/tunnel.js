@@ -56,10 +56,16 @@ export function acceptTunnel(channel,me,authorize,ready){
   tls.createServer({...tlsOptions(me,E2E),handshakeTimeout:15000},socket=>{
     const id=peerId(socket,E2E)
     socket.on('error',()=>socket.destroy())
-    if(!id||!authorize(id)){channel.destroy();return}
-    const session=http2.performServerHandshake(socket,options)
-    session.on('error',()=>{}).on('close',()=>channel.destroy())
-    session.setLocalWindowSize(WINDOW)
-    ready(session,id)
+    const enter=yes=>{
+      if(!yes||socket.destroyed){channel.destroy();return}
+      const session=http2.performServerHandshake(socket,options)
+      session.on('error',()=>{}).on('close',()=>channel.destroy())
+      session.setLocalWindowSize(WINDOW)
+      ready(session,id)
+    }
+    // An answer may take a while. The other side waits, and gives up by itself.
+    const answer=!!id&&authorize(id)
+    if(answer instanceof Promise)answer.then(enter)
+    else enter(answer)
   }).on('tlsClientError',()=>channel.destroy()).emit('connection',channel)
 }

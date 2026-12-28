@@ -2,7 +2,7 @@ import {spawn} from 'node:child_process'
 import {validId,validAllow,wire} from '../server/wire.js'
 import {uplink} from './uplink.js'
 // The connection to a server on the internet, through its SSH service.
-export function cloud(config,{key,allow,changed,incoming}){
+export function cloud(config,{key,allow,changed,incoming,name}){
   const {alias}=config
   if(!validId(alias)||!validAllow(config.allow||[]))throw Error('请检查 SSH 别名及设备白名单')
   let child,up,retry,stopped=false,failures=0,error=''
@@ -39,7 +39,7 @@ export function cloud(config,{key,allow,changed,incoming}){
         up.receive(m)
       }
     },offline)
-    up=uplink(send,{key,allow,changed,incoming})
+    up=uplink(send,{key,allow,changed,incoming,name})
   }
   connect()
   return {

@@ -1,25 +1,43 @@
-import {configure,publicInfo,sshArgs,update} from './pair.js'
+import {configure,publicInfo,sshArgs,update,save} from './pair.js'
 import {validAllow} from '../server/wire.js'
 import {uploadRoute} from './upload.js'
 import {readFileSync} from 'node:fs'
-import {homedir,hostname} from 'node:os'
+import {homedir} from 'node:os'
 import {dirname,join} from 'node:path'
-import {CHANGES,catalogRows,folderOf,sessionChanges} from './catalog.js'
+import {ask,CHANGES,PAGES,sessionPage,catalogRows,folderOf,sessionChanges} from './catalog.js'
+import {BROWSER,browserHost} from './browser.js'
+import {HISTORY,compareHistory} from './history.js'
 import {cloud} from './cloud.js'
 import {createLan} from './lan.js'
 import {createLink} from './link.js'
 import {loadIdentity,safetyCode} from './identity.js'
+import {nameBook,serverName,usualName} from './names.js'
 import {createNative,dshVersion} from './native.js'
 import {PREVIEW,LIMITS,previewHost,previewSettings,previewViewer,validPort} from './preview.js'
 import {validKey} from '../server/relay.js'
+import {createAccess} from './ssh-access.js'
+import {createSsh,IMPACT,LEAVE,plain} from './ssh-host.js'
 export const name='dslink'
 const versions={dsh:dshVersion(),dslink:JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')).version}
 export const inject=['connection','connection.authentication','webServer','workspaceRegistry','sessionController']
 export function apply(ctx){
   const configFile=process.env.DSH_LINK_CONFIG || join(homedir(),'.dsh-link','config.json')
   const dir=dirname(configFile),peers=new Map()
-  let link,lan,problem='',lanProblem='',config,busy=false,disposed=false
+  let link,lan,ssh,access,names,me,problem='',lanProblem='',config,busy=false,disposed=false
+  /* Set in the service that DSLINK itself installed on a host (host/host.mjs). Such an instance is reached over SSH
+     only: it looks for nobody, serves no local network and connects to no server. */
+  const managed=process.env.DSLINK_MANAGED
   // Development pages of other devices, and of this one for them. See preview.js.
+  const displayFile=join(dir,'display.json')
+  const display=value=>Object.fromEntries(['activity','usage','context'].map(key=>[key,value?.[key]!==false]))
+  let metrics=display()
+  try{metrics=display(JSON.parse(readFileSync(displayFile,'utf8')))}catch{}
+  async function setMetrics(value){
+    const next=display(value)
+    await save(displayFile,next)
+    metrics=next
+  }
+  const browsers=browserHost()
   const previews=previewSettings(join(dir,'preview.json'))
   const shows=previewHost({settings:previews,nameOf:v=>link.visitorName(v),
     ports:async()=>[ctx.webServer.port,...await link.ports(),...views.ports()],
@@ -38,22 +56,32 @@ export function apply(ctx){
     problem=''
   }
   try{
-    const me=loadIdentity(dir)
-    link=createLink({me,localPort:()=>ctx.webServer.port,onLeave:leave,preview:shows.incoming,
+    me=loadIdentity(dir)
+    names=nameBook(join(dir,'names.json'),usualName())
+    link=createLink({me,names,localPort:()=>ctx.webServer.port,onLeave:leave,preview:shows.incoming,
       savePins(pins){config={...config,pins};update(configFile,{pins}).catch(()=>{})}})
-    try{
-      lan=createLan({dir,me,name:process.env.DSH_LINK_NAME||hostname().replace(/\.(local|lan|home)$/i,''),
+    const name=names.own()
+    ssh=managed?undefined:createSsh({dir,me,name,version:versions.dslink,changed:()=>link.changed()})
+    access=createAccess({dir,me,name,versions,managed:!!managed,hidden:!!process.env.DSLINK_HIDDEN,incoming:link.incoming('ssh'),changed:()=>link.changed(),
+      async preview(device,port){
+        if(device){await actions['preview.allow']({device,port});return actions['preview.settings']({serve:true})}
+        await previews.change(()=>({serve:false,rules:[]}))
+        shows.check()
+      }})
+    link.useSsh(ssh,access)
+    if(!managed)try{
+      lan=createLan({dir,me,name,
         port:Number(process.env.DSH_LINK_LAN_PORT)||undefined,changed:()=>link.changed(),incoming:link.incoming('lan')})
       link.useLan(lan)
     }catch{lanProblem='无法读取局域网设置，请检查 '+join(dir,'lan.json')}
-    try{start(read())}
+    if(!managed)try{start(read())}
     catch(e){problem=e.code==='ENOENT'?'前往设置 → DSLINK 配置连接':'无法读取连接设置，请检查配置文件'}
   }catch{problem=lanProblem='无法读取或创建设备密钥，请检查 '+dir}
   ctx.effect(()=>{
     const timer=setInterval(()=>{if(config?.share)try{link?.updateAllow(read().allow)}catch{}},5000)
     return ()=>clearInterval(timer)
   },'DSLINK: reload device permissions')
-  ctx.effect(()=>()=>{disposed=true;views.stop();shows.close();link?.close();for(const id of peers.keys())leave(id)},'DSLINK: connections')
+  ctx.effect(()=>()=>{disposed=true;browsers.close();views.stop();shows.close();link?.close();for(const id of peers.keys())leave(id)},'DSLINK: connections')
   ctx.effect(()=>ctx.connection.fetch.register(uploadRoute(ctx,()=>link)),'DSLINK: upload to workspace')
   const native=createNative({connector:to=>link?link.connector(to):()=>(_,done)=>{done(Error('offline'))}})
   native.mount(ctx)
@@ -72,8 +100,18 @@ export function apply(ctx){
     return {...now,callers,visitors:visitors.map(coded),requests:requests.map(coded),mine:views.states(),
       rules:rules.map(r=>({...coded(r),name:of(r.device)?.name||'未知设备 '+r.device.slice(0,8)}))}
   }
-  const status=()=>({...link.status(),...versions,problem,lan:lan?lan.status():{error:lanProblem},preview:preview()})
+  const status=()=>({...link.status(),...versions,
+    // What this computer is called without a choice, and the name to register it under on a server.
+    usual:names.usual,register:serverName([names.own(),names.usual],me.id),metrics,problem,lan:managed?undefined:lan?lan.status():{error:lanProblem},ssh:ssh?.status(),access:access?.status(),preview:preview()})
   const actions={
+    metrics:({metrics})=>setMetrics(metrics),
+    // Who may come into this DSH over SSH.
+    'access.enable':({on})=>access.enable(on===true),
+    async 'access.allow'({device,name}){
+      if(!access.status().asking.some(d=>d.id===device))throw Error('这个申请已失效，请让对方重新连接')
+      await access.allow(device,name)
+    },
+    'access.remove':({device})=>access.remove(device),
     'lan-serve':({on})=>lan.serve(on===true),
     'lan-find':()=>lan.find(),
     'lan-code':()=>lan.newCode(),
@@ -82,8 +120,22 @@ export function apply(ctx){
     'lan-leave':()=>lan.leave(),
     trust:({to,code})=>link.trust(to,code),
     close:({to})=>link.forget(to),
-    start:()=>link.share(true),
-    stop:()=>link.share(false),
+    async rename({name}){
+      let next
+      try{next=await names.rename(name)}catch{throw Error('名称未能保存，请检查 '+dir+' 的写入权限')}
+      lan?.rename(next);ssh?.rename(next);access?.rename(next);link.renamed()
+    },
+    // Sharing lasts over a restart. It begins once that is written down, and ends at once in any case.
+    async start(){
+      try{await update(configFile,{share:true})}catch{throw Error('共享设置未能保存，没有开启。请检查 '+configFile+' 的写入权限')}
+      config={...config,share:true}
+      link.share(true)
+    },
+    async stop(){
+      link.share(false)
+      config={...config,share:false}
+      try{await update(configFile,{share:false})}catch{throw Error('已停止共享，但设置未能保存，重启后会再次开启。请检查 '+configFile+' 的写入权限')}
+    },
     async allow({allow}){
       if(!validAllow(allow))throw Error('invalid allowlist')
       config=await update(configFile,{allow})
@@ -124,9 +176,26 @@ export function apply(ctx){
       try {
         const body=await req.json(),{op,to,parent,address}=body
         if(req.headers.has('x-dsh-link')){
-          if(op!=='catalog'&&op!=='sessions')return Response.json({remote:true,...op==='about'&&{...versions,capabilities:[PREVIEW,CHANGES]}})
+          const visitor=link?.visitor(req.headers.get('x-dsh-link'))
+          if(!visitor)return new Response(null,{status:403})
+          if(op==='browser')return Response.json(await browsers.run(visitor,body.request))
+          if(op==='settings'||op==='metrics'){
+            if(op==='metrics')await setMetrics(body.metrics)
+            return Response.json({remote:true,metrics})
+          }
+          if(op==='history')return Response.json(await compareHistory(ctx.sessionController,body.range,req.signal))
+          // A device may give up its own way in over SSH, and only its own. The answer still gets through.
+          if(op===LEAVE){
+            await access.remove(visitor.id,300)
+            return Response.json({revoked:!access.trusts(visitor.id)})
+          }
+          if(op===IMPACT){
+            const {items}=await ctx.sessionController.list({},req.signal)
+            return Response.json({devices:link.status().active.filter(n=>n!==link.visitorName(visitor)),sessions:catalogRows([{id:'',path:'',sessionIds:new Set(items.filter(s=>s.running).map(s=>s.sessionId))}],[],items)[0].sessions.map(s=>s.title)})
+          }
+          if(op!=='catalog'&&op!=='sessions')return Response.json({remote:true,...op==='about'&&{...versions,metrics,capabilities:[PREVIEW,CHANGES,HISTORY,PAGES,BROWSER]}})
           const {items}=await ctx.sessionController.list({},req.signal)
-          if(op==='sessions')return Response.json(sessionChanges(items,body.known))
+          if(op==='sessions')return Response.json(body.page?sessionPage(items,body.known,body.page,ctx.workspaceRegistry):sessionChanges(items,body.known))
           const registry=ctx.workspaceRegistry
           return Response.json({workspaces:catalogRows(registry.list(),registry.archivedSessionIds,items,w=>folderOf(registry,w))})
         }
@@ -145,12 +214,17 @@ export function apply(ctx){
           }
           return result()
         }
+        if(op==='browser'){
+          if(!ownPage(parent)||!validKey(to)||native.homeOf(body.sessionId)!==to)return new Response(null,{status:403})
+          return Response.json(await ask(link.connector(to),op,{request:body.request},req.signal),private_)
+        }
+        if(op==='history')return Response.json(await ask(link.connector(to),op,{range:body.range},req.signal),private_)
         if(op==='catalog')
           try{return Response.json({workspaces:await link.catalog(to)})}
           catch(e){return Response.json({problem:e.code&&/[\u4e00-\u9fff]/.test(e.message)?e.message:'读取失败，请检查插件版本'})}
         if(op==='sessions')
-          try{return Response.json(await link.sessions(to,body.known))}
-          catch{return Response.json({problem:'读取失败'})} // the page asks for the whole list instead
+          try{return Response.json(await link.sessions(to,body.known,body.page))}
+          catch{return Response.json({problem:'读取失败'})}
         if(op==='peer')
           try{return Response.json(await link.about(to))}
           catch(e){return Response.json({problem:e.code&&/[\u4e00-\u9fff]/.test(e.message)?e.message:'暂时无法连接'})}
@@ -164,6 +238,12 @@ export function apply(ctx){
           if(!ownPage(parent))return new Response(null,{status:403})
           try{return Response.json(await viewing[op](body,parent),private_)}
           catch(e){return Response.json({problem:e.code==='preview'?e.message:'操作失败，请重试'},private_)}
+        }
+        if(ssh&&Object.hasOwn(ssh.actions,op)){
+          if(!ownPage(parent))return new Response(null,{status:403})
+          let result,failed
+          try{result=await ssh.actions[op](body)}catch(e){failed=plain(e)}
+          return Response.json({...status(),result,failed},private_)
         }
         let issue
         if(Object.hasOwn(actions,op)&&(lan||!op.startsWith('lan-')))

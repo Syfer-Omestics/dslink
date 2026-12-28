@@ -2,7 +2,7 @@ import {Duplex} from 'node:stream'
 import {randomBytes} from 'node:crypto'
 import {transmit} from '../server/wire.js'
 // This device's end of one relay connection, whichever way the relay is reached.
-export function uplink(send,{key,allow,changed,incoming}){
+export function uplink(send,{key,allow,changed,incoming,name}){
   const channels=new Map()
   let state,beat,closed=false
   function channel(id){
@@ -15,7 +15,7 @@ export function uplink(send,{key,allow,changed,incoming}){
     channels.set(id,c)
     return c
   }
-  const publish=()=>{if(state)send({op:'publish',allow:allow(),key})}
+  const publish=()=>{if(state)send({op:'publish',allow:allow(),key,name:name?.()})}
   return {
     publish,
     state:()=>state,

@@ -4,6 +4,9 @@ on:
     tags: ['v*']
 permissions:
   contents: write
+  # The build record that DSLINK asks for before it installs a package on an SSH host.
+  id-token: write
+  attestations: write
 jobs:
   release:
     runs-on: ubuntu-latest
@@ -19,6 +22,17 @@ jobs:
           mkdir -p dslink/server && cp -r package.json cordis.patch.yml plugin LICENSE THIRD_PARTY.md dslink/ && cp server/wire.js server/relay.js dslink/server/
           zip -qr dslink-client.zip dslink
           sha256sum install.sh dslink.tar.gz dslink-client.zip > SHA256SUMS
-      - run: gh release create "$GITHUB_REF_NAME" install.sh dslink.tar.gz dslink-client.zip SHA256SUMS --verify-tag --generate-notes
+      - name: Build the packages for managed SSH hosts
+        run: |
+          node host/build.mjs package x64 dist
+          node host/build.mjs package arm64 dist
+          node host/build.mjs list dist
+          rm dist/*.tar.gz.json
+      - uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: |
+            dist/dslink-host.json
+            dist/dslink-host-linux-*.tar.gz
+      - run: gh release create "$GITHUB_REF_NAME" install.sh dslink.tar.gz dslink-client.zip SHA256SUMS dist/* --verify-tag --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

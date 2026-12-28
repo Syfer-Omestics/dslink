@@ -354,6 +354,14 @@ export function createLan({dir,me,name,port=LAN_PORT,interfaces=lanInterfaces,ch
         catch(e){error=e;if(e.code!=='offline')break}
       throw error
     },
+    // Every member hears about it, also those that are away now, as soon as they meet one that knows.
+    rename(next){
+      next=deviceName(next)
+      if(next===name)return
+      name=next
+      adopt(rename(state.members,me.id,name))
+      radio?.announce()
+    },
     remove(id){if(trusts(id))adopt(expel(state.members,id))},
     leave(){
       tell({op:'members',members:expel(state.members,me.id)})

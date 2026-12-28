@@ -25,15 +25,14 @@ The plugin's interface and the server command output are in Chinese for now.
 
 ## Choose a connection
 
-This guide covers [DSLINK 0.7.0](https://github.com/Syfer-Omestics/dslink/releases/tag/v0.7.0). Keep DSH running on the computer that owns the session. The relay forwards traffic. Sessions stay on the machine running the task.
+This guide covers [DSLINK 0.8.0](https://github.com/Syfer-Omestics/dslink/releases/tag/v0.8.0). Keep DSH running on the computer that owns the session. The relay forwards traffic. Sessions stay on the machine running the task.
 
 | What you want to do | Setup | Who gets access |
 | --- | --- | --- |
 | Use two computers on the same network | [Local network](#local-network) | All paired devices can access each other |
 | Reach your home computer while away | [Internet relay](#through-a-server-on-the-internet) | The host chooses devices and starts sharing |
+| Use a Linux host you can already sign in to with an SSH key | [Linux hosts over SSH](#linux-hosts-over-ssh) | Your computer can access the host, not the other way round. No relay or sudo needed |
 | Keep a task running after shutting down your laptop | [Cloud workspace](#optional-a-cloud-workspace) | Start the task on the server. All devices registered on the hub can access it |
-
-In 0.7.0, SSH connects to the relay. Direct access to a Linux workspace with an existing SSH account is [in development for 0.8.0](#development).
 
 ## Install the plugin
 
@@ -43,7 +42,7 @@ On each computer, open **Plugins → Add plugin** in DSH. Enter the [npm package
 dsh-dslink
 ```
 
-To pin the version covered here, enter `dsh-dslink@0.7.0`. Keep the `dsh-` prefix. The npm package `dslink` belongs to another project. If your mirror lacks this version, use the official npm registry or the ZIP below.
+To pin the version covered here, enter `dsh-dslink@0.8.0`. Keep the `dsh-` prefix. The npm package `dslink` belongs to another project. If your mirror lacks this version, use the official npm registry or the ZIP below.
 
 **Compatibility** — Use DSH 0.3.x starting with 0.3.0-rc.4 or 0.4.x starting with 0.4.0-rc.1. If you run DSH yourself, use Node.js 24 or later.
 
@@ -85,7 +84,30 @@ Open Settings → DSLINK, paste the connection address and press the blue button
 
 On the host, click the sliders icon beside 远程设备 (remote devices). Compare the code below the device name with 本机验证码 in Settings → DSLINK on that device. If the codes match, select the device and click 开启本机共享… → 确认共享整个实例. This grants access to every project in the instance, including command execution.
 
-For access in both directions, repeat these steps on the other computer. Restarting DSH turns off internet sharing.
+For access in both directions, repeat these steps on the other computer. Sharing stays on when DSH restarts, until you stop it from 正在共享本机 at the bottom of the sidebar. Saving the server address again also stops it.
+
+## Linux hosts over SSH
+
+If you can already sign in to a Linux host with an SSH key, you can add it to your workspaces directly. No relay server and no sudo are needed. Projects, sessions and model settings stay on the host. The connection goes one way: the host gets no access to your computer.
+
+1. In Settings → DSLINK → SSH hosts, choose "Add SSH host" and enter the user, host and port.
+2. Check the host's fingerprint. Get it from the host's console or its administrator and paste it to compare.
+3. Pick a key of this computer and run the check. It only reads. Nothing is written.
+4. Choose how to connect, look at what will be written, and confirm.
+5. Enter a directory that exists on the host to open the project.
+
+| Way | When | Needs |
+| --- | --- | --- |
+| Use the DSH that is running | The host has DSH and DSLINK 0.8 | Its owner turns on SSH access in Settings → DSLINK there and allows this computer after comparing the verification code |
+| Separate installation | The host has no DSH | Ubuntu 22.04 or 24.04, an ordinary account, about 1.4 GB. This computer needs the [GitHub CLI](https://cli.github.com/), signed in, to verify where the package comes from |
+
+A separate installation only writes to `~/.local/share/dslink` of that account, one user-level service and its runtime folder. System settings and other DSH installations stay as they are. Add a model in the host's own settings before the first conversation. Keys of this computer are never copied.
+
+**Tasks go on when you disconnect**, and the page catches up when you return. Without lingering, however, the system stops the account's services once all its logins have ended. To keep them running, execute `loginctl enable-linger` on the host.
+
+Under "More" of a host you can take back this computer's permission, stop the instance, uninstall it (sessions, device identity and your projects stay) or remove only the local record. On a host without a screen, use the command shown on the page with `devices`, `allow CODE`, `remove CODE`, `preview CODE PORT` or `preview off`.
+
+Whoever can sign in to that account over SSH can already read its files and run commands. DSLINK does not change that.
 
 ## Using remote sessions
 
@@ -96,8 +118,19 @@ The 远程设备 (remote devices) section shows the state of each device. The fo
 - **Versions have to match.** Projects join the workspace list when both computers run the same DSH version. 0.3.0-rc.4 and 0.3.0-rc.5 also work together, 0.4 and 0.3 do not. Otherwise they are listed under 远程设备 and open in a window of their own, with everything still available.
 - **Search.** With DSH 0.4 the sidebar search covers the conversations of every connected device. Results of a slow device follow the others.
 - **Several folders.** A workspace of DSH 0.4 can have more than one folder. To add one to a workspace of another computer, enter its absolute path there. It is saved at once.
-- **Lost connections recover.** Projects are marked （离线） (offline) meanwhile. Remote tasks keep running. Once connected again, only what was missed is fetched: the history you had loaded and your place in it stay, and pending approvals come back. If the histories disagree or more than about 500 messages are missing, DSLINK reloads the last page. Local sessions are not affected.
-- **Some things belong to one computer.** Settings, plugins and automations are always those of the computer you are using. Remote files cannot be opened with local apps. View them in the file panel instead.
+- **Two-way access.** For a cloud connection, allow the other device and start sharing on both computers. Cloud sharing stays on after a restart until you stop it.
+- **Remote settings.** Select a remote model and permission preset in the composer. Use the settings icon beside the device name under 远程设备 to open that computer’s DSH settings. Under DSLINK → 远端会话统计, choose which remote statistics to show (speed and turns, usage and cache hits, context usage). Close the panel to refresh. The regular settings button still manages your computer.
+- **Live updates.** The sidebar shows new sessions and running status. Open a session to follow its conversation and trace. File browsing and terminals operate on the project host.
+- **Paging.** The first page holds up to 20 summaries per device, prioritizing the last opened, pinned and running sessions. DSLINK prefetches the latest page of each nonempty top-level session on that page. Turn this off locally in Settings → DSLINK → 远端历史. Scroll down or use the down arrow beside the device for more sessions. Scroll up in a conversation for earlier messages.
+- **Recovery.** After a disconnect, remote tasks can continue. On reconnect DSLINK compares loaded summaries and checks the retained conversation in groups of up to 256 events, filling gaps, replacing edits and removing truncated entries. After at least five minutes offline, a page reload or cache eviction, it starts with the latest page. Update both plugins for these features. Older peers retain the previous list and recovery behavior.
+
+## Browsing on the remote computer
+
+Choose 远端浏览器 in a remote session’s right sidebar and enter an HTTP or HTTPS address. The page runs in Chrome, Edge or Chromium on that computer, so `localhost` points there. If necessary, set `DSH_LINK_BROWSER` to the absolute path of the browser executable before starting DSH on that host.
+
+Each tab has its own temporary profile. You can click, scroll, type and submit forms. Login state lasts until the tab closes, the connection drops or the tab is idle in the background for 90 seconds. Downloads are disabled. Submissions are never automatically repeated after a disconnect.
+
+**Only share DSH with devices you trust.** Access includes changing remote DSH settings, running commands and browsing through the host’s network. The host can see what you type. The port permissions below apply only to the dev preview feature.
 
 ## Previewing a remote dev server
 
@@ -144,9 +177,9 @@ Its projects, sessions and API key live on that server, so the server's administ
 | Command | Purpose |
 | --- | --- |
 | `dslink address` | Show the connection address |
-| `dslink register 'KEY' [NAME]` | Register a client |
-| `dslink list` | List devices and whether they are online |
-| `dslink remove NAME` | Remove a device and disconnect it |
+| `dslink register 'KEY' [NAME]` | Register a client. The copied command already ends with a name taken from the computer. Names may repeat: the server gives each device an id that never changes, and permissions follow the id. Devices registered before 0.8 keep the name they were registered under as their id. To rename a computer, click its name in the first row of 远程设备 in the sidebar (0.8 on both sides for cloud and SSH connections) |
+| `dslink list` | List devices: name, id, kind, and whether they are online |
+| `dslink remove NAME` | Remove a device and disconnect it. If several devices have that name none is removed. Use `dslink remove --id ID` |
 | `dslink model` | Set the cloud workspace's model |
 
 To upgrade the plugin, uninstall it in DSH and reinstall `dsh-dslink`. Your keys and connection settings are preserved.
@@ -157,7 +190,7 @@ To upgrade the server, run the server installation command again. Devices, data 
 - `--join ADDRESS --name gpu-01` adds this machine to an existing hub as a workspace host. It needs no public IP.
 - `--uninstall` removes the program and keeps your data. Add `--purge` to delete the data too.
 
-> **Back up cloud workspace data before upgrading.** Running the 0.7.0 installer again upgrades an existing cloud workspace to DSH 0.4.0-rc.1. DSH 0.4 converts workspace records. DSH 0.3 cannot open the converted records.
+> **Back up cloud workspace data before upgrading.** Since 0.7.0, running the installer again upgrades an existing cloud workspace to DSH 0.4.0-rc.1. DSH 0.4 converts workspace records. DSH 0.3 cannot open the converted records.
 
 **Upgrading from 0.6**: upgrade one computer at a time. The relay needs no upgrade. Remote previews need 0.7 on both computers, everything else works as before. To do without them, turn off both switches under 设置 → DSLINK → 开发预览. Sessions, terminals and pairings are not affected.
 
@@ -187,11 +220,6 @@ Please report vulnerabilities through [GitHub security advisories](https://githu
 
 ## Development
 
-**0.8.0 is in development.** The following features are absent from the 0.7.0 release. See the [SSH design and test results](docs/0.8.0.md), [0.7.0 preview tests](docs/0.7.0.md) and [product principles](docs/product.md) in Chinese.
-
-- **Linux hosts over SSH.** Verify the host fingerprint and select a key. Reuse an authorized DSH instance or install a separate user service on Ubuntu. The installer requires a signed-in GitHub CLI and a verified release bundle. A production bundle is still pending.
-- **Remote settings.** The device settings button manages the remote DSH instance and its session statistics. The regular settings button manages your computer.
-- **Session history.** Load up to 20 summaries at a time per device. Prefetching the latest conversation page is optional. After a short outage, DSLINK checks cached history for edits, gaps and truncation.
-- **Remote browser.** Chrome, Edge or Chromium runs on the project host with a temporary profile. It can reach the host’s network and see your input. Preview port permissions apply only to the separate dev preview feature.
+The [product principles](docs/product.md) and the design and measurements of [0.7.0 remote preview](docs/0.7.0.md) and [0.8.0 SSH hosts, device ids and names](docs/0.8.0.md) are in Chinese.
 
 [MIT](LICENSE) · [Third-party code](THIRD_PARTY.md)

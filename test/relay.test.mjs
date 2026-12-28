@@ -52,8 +52,18 @@ test('relay checks allowlist, direction, stream ownership and immediate revocati
  const id2='b'.repeat(32)
  await c.wait('list',m=>m.hosts.includes('b')&&m.clients.join()==='a'&&m.keys.b==='f'.repeat(40))
  c.send({op:'open',to:'b',id:id2});assert.equal((await b.wait('incoming')).from,'c')
+ // Names are labels: they may repeat, only their owner changes them, and each device learns which one it was registered with.
+ a.send({op:'publish',allow:['b'],name:' same\u001b\tname '});c.send({op:'publish',allow:[],name:'same name'})
+ const told=await b.wait('list',m=>false).catch(()=>{});assert.equal(told,undefined,'a workspace host is not told who else there is')
+ assert.deepEqual((await a.wait('list',m=>m.names.c==='same name')).names,{b:'b',c:'same name'})
+ assert.deepEqual((await c.wait('list',m=>m.names.a==='same name')).names,{a:'same name',b:'b'})
  const again=user('a','owner')
+ // Turned away, it does not get a second try as somebody else.
+ again.send({op:'hello',id:'ghost',role:'owner'})
  await again.wait('busy')
+ const admin=net.connect(path);admin.write('{"op":"devices"}\n')
+ let text='';for await(const b of admin)text+=b
+ assert.deepEqual(JSON.parse(text),{a:{name:'same name',online:true},b:{online:true},c:{name:'same name',online:true}})
  a.send({op:'ping'});a.send({op:'open',to:'b',id:'c'.repeat(32)});assert.equal((await b.wait('incoming')).from,'a')
 })
 test('one-use link, origin, host checks and no forwarding before login',async t=>{

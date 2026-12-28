@@ -90,7 +90,7 @@ check_login() {
     [[ $out == *'"op":"list"'* ]] && break
     sleep 1
   done
-  dslink remove "$probe" >/dev/null || true
+  dslink remove "$(cat "$key.pub")" >/dev/null || true
   [[ $out == *'"op":"list"'* ]] && return
   tail -n 6 "$work/check.log" >&2
   explain_ssh

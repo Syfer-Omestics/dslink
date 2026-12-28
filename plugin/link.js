@@ -1,17 +1,47 @@
+import {Duplex} from 'node:stream'
 import {connect} from 'node:net'
-import {permits,validAllow} from '../server/wire.js'
+import {permits,plainName,validAllow,wire} from '../server/wire.js'
 import {validKey} from '../server/relay.js'
 import {readAbout,readCatalog,readSessions} from './catalog.js'
 import {gateway} from './gateway.js'
 import {safetyCode} from './identity.js'
+import {madeUp} from './names.js'
 import {acceptTunnel,dialTunnel,fail} from './tunnel.js'
 /* Every other device, however it is reached. A route is one way to a device: through a local server
    or through the server on the internet. Routes with the same device id become one entry, requests
-   take the best route that works, and each route carries its own end-to-end tunnel. */
-export function createLink({me,localPort,onLeave=()=>{},savePins=()=>{},graceMs=30000,preview}){
+   take the best route that works, and each route carries its own end-to-end tunnel. A route over SSH (ssh-host.js)
+   only exists while it is connected, so choosing one never signs in anywhere. */
+export function streamTo(session,id){
+  const stream=session.request({':method':'POST',':path':'/'+id},{endStream:false})
+  stream.on('error',()=>{})
+  // Older Node 24 HTTP clients cork a trailing empty string with the headers and
+  // body. HTTP/2 writev can corrupt that batch. Convert each write to bytes first.
+  const socket=Duplex.from({readable:stream,writable:stream})
+  socket.on('error',()=>{})
+  socket.setNoDelay=socket.setKeepAlive=()=>socket
+  socket.destroySoon=()=>socket.end()
+  return socket
+}
+const NAMES='/names'
+export function createLink({me,localPort,onLeave=()=>{},savePins=()=>{},graceMs=30000,preview,names}){
   const tunnels=new Map(),problems=new Map(),conflicts=new Map(),views=new Map(),absent=new Map()
-  const accepted=new Set(),inbound=new Map()
-  let cloud,lan,allow=[],pins={},sharing=false
+  const accepted=new Set(),inbound=new Map(),told=new Set()
+  let cloud,lan,ssh,access,allow=[],pins={},sharing=false
+
+  // ---- names. Both ends of a tunnel keep one stream open and say what they are called, again whenever that changes.
+  // A device from before this closes the stream, and is shown under its registered name.
+  function calling(){
+    const s=cloud?.state(),registered=s?.label||s?.self
+    // A name that somebody gave this device on the server stays until it is given one here.
+    return names.chosen()||(registered&&!madeUp(registered,me.id)?registered:names.own())
+  }
+  // The name of a device on the server. Its own word, over an encrypted connection, comes before the server's.
+  const labelOf=(name,id)=>names&&(names.of(id)||plainName(cloud?.state()?.names?.[name]))
+  function introduce(stream,id){
+    const send=wire(stream,stream,m=>names.learn(id,m?.name),()=>{told.delete(send);stream.destroy()})
+    told.add(send)
+    send({name:calling()})
+  }
 
   // ---- routes out
   function cloudRoutes(){
@@ -34,18 +64,22 @@ export function createLink({me,localPort,onLeave=()=>{},savePins=()=>{},graceMs=
   function pinDevice(name,id){pins={...pins,[name]:id};savePins(pins)}
   function devices(){
     const all=new Map()
-    for(const route of [...(lan?.routes()||[]),...cloudRoutes()]){
+    for(const route of [...(lan?.routes()||[]),...ssh?.routes()||[],...cloudRoutes()]){
       const id=route.id||route.name,d=all.get(id)
+      // Stopped by the user, or kept to its SSH connection. Another way in never takes over by itself.
+      if(!(ssh?.permits(id,route.kind)??true))continue
       if(d)d.routes.push(route)
-      else all.set(id,{id,name:lan?.trusts(id)&&lan.name(id)||route.name,routes:[route]})
+      // What the user calls an SSH host is its name on every way.
+      else all.set(id,{id,name:ssh?.label(id)||lan?.trusts(id)&&lan.name(id)||route.kind==='cloud'&&labelOf(route.name,id)||names?.of(id)||route.name,routes:[route]})
     }
-    const list=[...all.values()].sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:a.id<b.id?-1:1),count=new Map()
+    const list=[...all.values()].sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:a.id<b.id?-1:1),count=new Map(names?[[calling(),1]]:[])
     for(const d of list){
       d.routes.sort((a,b)=>a.rank-b.rank||(a.key<b.key?-1:1))
       count.set(d.name,(count.get(d.name)||0)+1)
     }
-    // Same name, different key: the start of the code tells them apart, the same way on every device.
-    for(const d of list)if(count.get(d.name)>1&&validKey(d.id))d.label=d.name+' · '+safetyCode(d.id).slice(0,4)
+    // Same name, different key: the start of the code tells them apart, the same way on every device. This computer
+    // counts too, or its own name could stand for another one.
+    for(const d of list)if(count.get(d.name)>1)d.label=d.name+' · '+(validKey(d.id)?safetyCode(d.id).slice(0,4):d.id.slice(0,8))
     return list
   }
   // A server chooses the names, so a name never stands in for an id.
@@ -56,33 +90,34 @@ export function createLink({me,localPort,onLeave=()=>{},savePins=()=>{},graceMs=
   function tunnel(route){
     let t=tunnels.get(route.key)
     if(!t){
-      t=dialTunnel(route.open(),me,route.verify)
+      let id=route.id
+      t=route.session?Promise.resolve(route.session):dialTunnel(route.open(),me,actual=>{route.verify(actual);id=actual})
       tunnels.set(route.key,t)
       const gone=()=>{if(tunnels.get(route.key)===t)tunnels.delete(route.key)}
-      t.then(session=>{problems.delete(route.key);if(route.kind==='cloud')conflicts.delete(route.name);session.on('close',gone)},
+      t.then(session=>{problems.delete(route.key);if(route.kind==='cloud')conflicts.delete(route.name);session.on('close',gone)
+          if(!names||session.closed||session.destroyed)return
+          const stream=session.request({':method':'POST',':path':NAMES},{endStream:false})
+          stream.on('error',()=>{})
+          introduce(stream,id)},
         e=>{problems.set(route.key,e.message);gone()})
     }
     return t
   }
-  // The best connection that works, handed to `use`.
-  async function reach(to,use){
-    const routes=find(to)?.routes||[]
+  // The best connection that works, handed to `use`. With `only` no other kind is tried.
+  async function reach(to,use,only){
+    const routes=(find(to)?.routes||[]).filter(r=>!only||r.kind===only)
     let error=fail('设备离线或尚未授权','offline')
     for(const route of routes)try{return use(await tunnel(route),route)}catch(e){error=e}
     throw error
   }
   // One byte stream to the other device's DSH. The id lets that DSH recognise the request.
-  const dial=(to,id)=>reach(to,session=>{
-    const stream=session.request({':method':'POST',':path':'/'+id},{endStream:false})
-    stream.on('error',()=>{})
-    stream.setNoDelay=stream.setKeepAlive=()=>stream
-    return stream
-  })
+  const dial=(to,id)=>reach(to,session=>streamTo(session,id))
   // http.request takes its connection through a callback when it is not ready yet.
   const connector=to=>id=>(_,done)=>{dial(to,id).then(s=>done(null,s),done)}
 
   // ---- requests in
   const welcome={
+    ssh:(from,id)=>!!access?.trusts(id),
     lan:(from,id)=>from===id&&!!lan?.trusts(id),
     // '*' is for workspace hosts, which serve every device registered on their server.
     cloud(from,id){
@@ -94,15 +129,21 @@ export function createLink({me,localPort,onLeave=()=>{},savePins=()=>{},graceMs=
       return false
     }
   }
-  const incoming=kind=>(from,channel)=>acceptTunnel(channel,me,id=>welcome[kind](from,id),(session,id)=>{
+  const incoming=kind=>(from,channel)=>acceptTunnel(channel,me,id=>kind==='ssh'?access?.authorize(id):welcome[kind](from,id),(session,id)=>{
     const visitor={kind,from,id,session}
     accepted.add(visitor)
     session.on('close',()=>{accepted.delete(visitor);release(visitor)})
     session.on('stream',(stream,headers)=>{
       const path=String(headers[':path']),key=path.slice(1)
       stream.on('error',()=>{})
+      // Taken back a moment ago: what is open ends shortly, and nothing new begins.
+      if(kind==='ssh'&&!welcome.ssh(from,id))return stream.destroy()
       // Development previews have permissions of their own and never reach this DSH.
       if(preview&&path.startsWith('/preview/'))return preview(visitor,path,stream,headers)
+      if(names&&path===NAMES){
+        stream.respond({':status':200})
+        return introduce(stream,id)
+      }
       if(!/^[0-9a-f]{32}$/.test(key)||inbound.has(key))return stream.destroy()
       inbound.set(key,visitor)
       stream.respond({':status':200})
@@ -113,7 +154,7 @@ export function createLink({me,localPort,onLeave=()=>{},savePins=()=>{},graceMs=
       stream.pipe(local).pipe(stream)
     })
   })
-  const nameOf=v=>v.kind==='lan'?lan?.name(v.id)||v.from:v.from
+  const nameOf=v=>v.kind==='lan'?lan?.name(v.id)||v.from:v.kind==='ssh'?access?.name(v.id)||v.from:labelOf(v.from,v.id)||v.from
   const settle=id=>{if(![...inbound.values()].some(v=>v.id===id))onLeave(id)}
   function release(visitor){
     let had=false
@@ -143,21 +184,27 @@ export function createLink({me,localPort,onLeave=()=>{},savePins=()=>{},graceMs=
     view?.then(v=>v.close(),()=>{})
   }
   const codes=names=>Object.fromEntries(names.map(n=>[n,pins[n]||cloud?.state()?.keys?.[n]]).filter(([,id])=>validKey(id)).map(([n,id])=>[n,safetyCode(id)]))
+  // What the devices behind these ids are called.
+  const labels=list=>Object.fromEntries(list.map(n=>[n,labelOf(n,pins[n]||cloud?.state()?.keys?.[n])]).filter(([,label])=>label))
   return {
     incoming,changed:enforce,
+    // This computer has another name now.
+    renamed(){const name=calling();for(const send of told)send({name});cloud?.publish()},
     useLan(next){lan=next},
+    // ssh: the SSH hosts of this computer. access: who may come in over SSH.
+    useSsh(next,own){ssh=next;access=own},
     useCloud(start,settings){
       cloud?.close()
       allow=settings.allow||[];pins=settings.pins||{};sharing=settings.share===true
       conflicts.clear()
       cloud=undefined
       enforce()
-      cloud=start({key:me.id,allow:()=>sharing?allow:[],changed:enforce,incoming:incoming('cloud')})
+      cloud=start({key:me.id,name:()=>names&&calling(),allow:()=>sharing?allow:[],changed:enforce,incoming:incoming('cloud')})
     },
     status(){
       const s=cloud?.state(),clients=s?.clients||[]
       return {
-        self:s?.self,online:s?.online||[],clients,codes:codes([...new Set([...clients,...allow])]),
+        self:s?.self,called:names&&calling(),online:s?.online||[],clients,codes:codes([...new Set([...clients,...allow])]),names:labels([...new Set([...clients,...allow,...conflicts.keys()])]),
         hosts:devices().map(d=>({id:d.id,name:d.label||d.name,via:d.routes[0].kind,code:validKey(d.id)?safetyCode(d.id):undefined,
           problem:problems.get(d.routes[0].key),
           changed:d.routes.map(r=>r.kind==='cloud'&&conflicts.get(r.name)).filter(Boolean).map(safetyCode)[0]})),
@@ -167,12 +214,14 @@ export function createLink({me,localPort,onLeave=()=>{},savePins=()=>{},graceMs=
         opened:[...views.keys()]
       }
     },
+    visitor:key=>inbound.get(key),
     source:key=>inbound.get(key)?.id,
     visitorName:nameOf,
     // The devices that may come in, for permissions given before they ask.
     callers(){
       const list=new Map((lan?.status().members||[]).map(m=>[m.id,m.name]))
-      for(const name of allow)if(pins[name]&&!list.has(pins[name]))list.set(pins[name],name)
+      for(const name of allow)if(pins[name]&&!list.has(pins[name]))list.set(pins[name],labelOf(name,pins[name])||name)
+      for(const d of access?.status().devices||[])if(access.trusts(d.id)&&!list.has(d.id))list.set(d.id,d.name)
       return [...list].map(([id,name])=>({id,name,code:safetyCode(id)}))
     },
     // One connection to a device. Whoever takes it stays on it: a later, better route is not used by itself.
@@ -185,6 +234,8 @@ export function createLink({me,localPort,onLeave=()=>{},savePins=()=>{},graceMs=
       for(const name of ids){
         const hint=cloud?.state()?.keys?.[name]
         if(!allow.includes(name)&&!pins[name]&&validKey(hint))pinDevice(name,hint)
+        // Remembered, so that the list still says who this is while the device is away.
+        if(pins[name]&&names&&!names.of(pins[name]))names.learn(pins[name],labelOf(name))
       }
       allow=ids
       cloud?.publish()
@@ -202,7 +253,7 @@ export function createLink({me,localPort,onLeave=()=>{},savePins=()=>{},graceMs=
     share(enabled){sharing=enabled;cloud?.publish();enforce()},
     connector,
     async catalog(to){return readCatalog(connector(to))},
-    async sessions(to,known){return readSessions(connector(to),known)},
+    async sessions(to,known,page){return readSessions(connector(to),known,page)},
     // The id is only certain once the device has proved it, which reading the versions does.
     async about(to){
       const about=await readAbout(connector(to))
@@ -217,7 +268,7 @@ export function createLink({me,localPort,onLeave=()=>{},savePins=()=>{},graceMs=
     },
     forget,
     close(){
-      cloud?.close();lan?.close()
+      cloud?.close();lan?.close();ssh?.close();access?.close()
       for(const to of [...views.keys()])forget(to)
       for(const v of accepted)v.session.destroy()
       for(const t of tunnels.values())t.then(s=>s.destroy(),()=>{})

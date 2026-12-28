@@ -22,7 +22,8 @@ export async function until(what,check,seconds=15){
 export const freePort=()=>randomInt(20000,45000)
 export const SESSION='session-00000000-0000-0000-0000-000000000001',PAGE='http://127.0.0.1:9'
 export async function device(t,name,{port,dir,lan=true,graceMs,deaf,limits,capabilities=[PREVIEW],sessions,hasSession=async id=>id===SESSION,nameless}={}){
-  if(!dir){dir=mkdtempSync(join(tmpdir(),'dslink-device-'));t.after(()=>rmSync(dir,{recursive:true,force:true}))}
+  const made=!dir
+  if(made)dir=mkdtempSync(join(tmpdir(),'dslink-device-'))
   const me=loadIdentity(dir),seen=[],pinned=[]
   const web=http.createServer((req,res)=>{
     const source=link.source(req.headers['x-dsh-link'])
@@ -54,7 +55,8 @@ export async function device(t,name,{port,dir,lan=true,graceMs,deaf,limits,capab
   }
   let open=true
   const stop=()=>{if(open){open=false;views.stop();shows.close();link.close();web.closeAllConnections();web.close()}}
-  t.after(stop)
+  // Stopped first and removed last: a name that was just learned may still be on its way to the disk.
+  t.after(async()=>{stop();await book?.settled();if(made)rmSync(dir,{recursive:true,force:true,maxRetries:5})})
   const self={name,dir,me,link,book,async rename(to){const next=await book.rename(to);net?.rename(next);link.renamed()},lan:net,seen,left,pinned,stop,settings,shows,views,homes,web:web.address().port,
     hosts:()=>link.status().hosts.map(h=>h.name).sort().join(),
     title:async to=>(await link.catalog(to))[0].title,

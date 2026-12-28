@@ -21,6 +21,7 @@ jobs:
           - {os: ubuntu-latest, dsh: 0.3.0-rc.4}
           - {os: ubuntu-latest, dsh: next}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -30,6 +31,7 @@ jobs:
       - run: node test/smoke.mjs
   compatibility:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -42,6 +44,7 @@ jobs:
       matrix:
         os: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -75,6 +78,7 @@ jobs:
       matrix:
         os: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -85,6 +89,8 @@ jobs:
           node host/build.mjs list dist
       - name: An ordinary account that can be signed in to
         run: |
+          # GitHub's image hands every account the folders of its own user. An ordinary machine does not.
+          sudo sed -i '/^XDG_/d' /etc/environment
           sudo systemctl start ssh
           sudo useradd -m -s /bin/bash lab
           mkdir -p ~/lab/.ssh

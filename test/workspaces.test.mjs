@@ -3,8 +3,8 @@ import assert from 'node:assert/strict'
 import {mkdtemp,readFile,readdir,rm,symlink} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
-import {catalogRows,sessionChanges} from '../plugin/catalog.js'
-import {leaf,storeFile} from '../plugin/upload.js'
+import {catalogRows,folderOf,sessionChanges} from '../plugin/catalog.js'
+import {leaf,storeFile,uploadRoute} from '../plugin/upload.js'
 import {gateway} from '../plugin/gateway.js'
 import http from 'node:http'
 import {once} from 'node:events'
@@ -17,6 +17,20 @@ test('catalog respects workspace membership, archive state and activity, omittin
 test('upload rejects paths, hidden configuration and Windows device names',()=>{
  for(const name of ['../file','a/b','C:\\file','a:b','.env','NUL.txt','pic.','bad\nfile','','a'.repeat(226)])assert.throws(()=>leaf(name))
  assert.equal(leaf('作品 1.txt'),'作品 1.txt')
+})
+test('the folder of a workspace is found in DSH 0.3 and 0.4',async t=>{
+ const dir=await import('node:fs/promises').then(async fs=>fs.realpath(await mkdtemp(join(tmpdir(),'dsh-link-folder-'))))
+ t.after(()=>rm(dir,{recursive:true,force:true}))
+ const older={list:()=>[{id:'p',title:'P',path:dir,sessionIds:[]}]}
+ const newer={list:()=>[{id:'p',title:'P',defaultEnvironmentId:'e',sessionIds:[]}],environments:{mainDirectory:id=>id==='e'?dir:assert.fail(id)}}
+ for(const [n,registry] of [older,newer].entries()){
+   assert.equal(catalogRows(registry.list(),[],[],w=>folderOf(registry,w))[0].path,dir)
+   const route=uploadRoute({workspaceRegistry:registry},()=>({source:()=>({})}))
+   const send=workspace=>route.fetch(new Request('http://x',{method:'POST',body:'hi',duplex:'half',headers:{'x-dsh-link':'1','x-link-action':'1','x-workspace-id':workspace,'x-file-name':'up'+n+'.txt'}}))
+   assert.equal((await send('p')).status,200)
+   assert.equal(await readFile(join(dir,'up'+n+'.txt'),'utf8'),'hi')
+   assert.equal((await send('q')).status,403)
+ }
 })
 test('atomic publish, no overwrites, canceled, large and revoked uploads leave no parts',async t=>{
  const dir=await mkdtemp(join(tmpdir(),'dsh-link-upload-'))

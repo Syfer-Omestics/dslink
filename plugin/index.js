@@ -4,7 +4,7 @@ import {uploadRoute} from './upload.js'
 import {readFileSync} from 'node:fs'
 import {homedir,hostname} from 'node:os'
 import {dirname,join} from 'node:path'
-import {CHANGES,catalogRows,sessionChanges} from './catalog.js'
+import {CHANGES,catalogRows,folderOf,sessionChanges} from './catalog.js'
 import {cloud} from './cloud.js'
 import {createLan} from './lan.js'
 import {createLink} from './link.js'
@@ -128,7 +128,7 @@ export function apply(ctx){
           const {items}=await ctx.sessionController.list({},req.signal)
           if(op==='sessions')return Response.json(sessionChanges(items,body.known))
           const registry=ctx.workspaceRegistry
-          return Response.json({workspaces:catalogRows(registry.list(),registry.archivedSessionIds,items)})
+          return Response.json({workspaces:catalogRows(registry.list(),registry.archivedSessionIds,items,w=>folderOf(registry,w))})
         }
         const private_={headers:{'cache-control':'no-store'}}
         if(!link)return Response.json({error:problem})

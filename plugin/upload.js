@@ -1,6 +1,7 @@
 import {join,extname,resolve} from 'node:path'
 import {randomUUID} from 'node:crypto'
 import {link,open,realpath,unlink} from 'node:fs/promises'
+import {folderOf} from './catalog.js'
 import {utf8Bytes,cleanLine} from './text.js'
 const LIMIT=8*1024*1024
 
@@ -46,9 +47,9 @@ export function uploadRoute(ctx,relay){
     path:'/api/dsh-link-upload',methods:['POST'],requestBody:'streaming',
     async fetch(req){
       const id=req.headers.get('x-dsh-link'),workspace=req.headers.get('x-workspace-id')
-      const row=()=>ctx.workspaceRegistry.list().find(w=>w.id===workspace)
-      const root=row()?.path
-      const allowed=()=>!!id&&!!relay()?.source(id)&&!!root&&row()?.path===root
+      const folder=()=>{const all=ctx.workspaceRegistry,w=all.list().find(w=>w.id===workspace);return w&&folderOf(all,w)}
+      const root=folder()
+      const allowed=()=>!!id&&!!relay()?.source(id)&&!!root&&folder()===root
       if(!allowed()||req.headers.get('x-link-action')!=='1')return new Response(null,{status:403})
       if(Number(req.headers.get('content-length'))>LIMIT)return new Response(null,{status:413})
       try{

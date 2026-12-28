@@ -31,7 +31,7 @@ In DSH on each computer, open Plugins → Add plugin, paste this address, instal
 https://github.com/Syfer-Omestics/dslink
 ```
 
-Without Git, download [dslink-client.zip](https://github.com/Syfer-Omestics/dslink/releases/latest/download/dslink-client.zip), unzip it somewhere permanent and enter the folder's path instead. DSH 0.3.x (0.3.0-rc.4 or later) is required. Do not install `dslink` from npm. That is an unrelated project.
+Without Git, download [dslink-client.zip](https://github.com/Syfer-Omestics/dslink/releases/latest/download/dslink-client.zip), unzip it somewhere permanent and enter the folder's path instead. DSH 0.4.x (0.4.0-rc.1 or later) or 0.3.x (0.3.0-rc.4 or later) is required. Do not install `dslink` from npm. That is an unrelated project.
 
 ## Local network
 
@@ -72,7 +72,9 @@ Projects of other computers appear in the workspace list with the device name be
 
 The 远程设备 (remote devices) section shows the state of each device. The folder icon beside it adds a directory of another computer.
 
-- **Versions have to match.** Projects join the workspace list when both computers run the same DSH version. 0.3.0-rc.4 and 0.3.0-rc.5 also work together. Otherwise they are listed under 远程设备 and open in a window of their own, with everything still available.
+- **Versions have to match.** Projects join the workspace list when both computers run the same DSH version. 0.3.0-rc.4 and 0.3.0-rc.5 also work together, 0.4 and 0.3 do not. Otherwise they are listed under 远程设备 and open in a window of their own, with everything still available.
+- **Search.** With DSH 0.4 the sidebar search covers the conversations of every connected device. Results of a slow device follow the others.
+- **Several folders.** A workspace of DSH 0.4 can have more than one folder. To add one to a workspace of another computer, enter its absolute path there. It is saved at once.
 - **Lost connections recover.** Projects are marked （离线） (offline) meanwhile. Remote tasks keep running. Once connected again, only what was missed is fetched: the history you had loaded and your place in it stay, and pending approvals come back. After a long time away, with more than about 500 messages missed, only the last page is loaded. Local sessions are not affected.
 - **Some things belong to one computer.** Settings, plugins and automations are always those of the computer you are using. Remote files cannot be opened with local apps. View them in the file panel instead.
 

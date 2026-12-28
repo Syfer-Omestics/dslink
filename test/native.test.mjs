@@ -18,11 +18,11 @@ const B='b'.repeat(40),C='c'.repeat(40),id=n=>'session-00000000-0000-0000-0000-'
 const row=(n,more)=>({sessionId:id(n),updatedAt:n,running:false,...more}),space=(workspaceId,...n)=>({workspaceId,title:workspaceId,path:'/'+workspaceId,sessionIds:n.map(id)})
 
 // One DSH as a page sees it: requests, and streams over a socket that can be cut.
-function dsh(name,{sessions=[],spaces=[]}){
+function dsh(name,{sessions=[],spaces=[],environments}){
   const calls=[],sockets=new Set(),streams=new Set()
   const first={
     '$events':()=>({type:'ready',clientId:'client-'+name,host:{home:'/'+name}}),
-    'workspace/follow':()=>({type:'baseline',value:{items:spaces,archivedSessionIds:[],pinnedSessionIds:[]}}),
+    'workspace/follow':()=>({type:'baseline',value:{items:spaces,archivedSessionIds:[],pinnedSessionIds:[],...environments&&{environments}}}),
     'session/control':()=>({type:'baseline',value:{projections:Object.fromEntries(sessions.map(s=>[s.sessionId,{asOfSeq:1,values:{title:name}}]))}}),
     'sessionStatus/follow':()=>({type:'baseline',items:[]})
   }
@@ -47,7 +47,7 @@ function dsh(name,{sessions=[],spaces=[]}){
           if(m.type==='open'){
             const x={endpoint:m.endpoint,push:value=>fire('message',{data:JSON.stringify({type:'item',streamId:m.streamId,value})})}
             mine.add(x);streams.add(x);calls.push(m.endpoint+' stream')
-            queueMicrotask(()=>x.push(self.opens[m.endpoint]?.(m.payload.args.request)??first[m.endpoint]?.()??{by:name}))
+            queueMicrotask(()=>{for(const f of [self.opens[m.endpoint]?.(m.payload.args.request)??first[m.endpoint]?.()??{by:name}].flat())x.push(f)})
           }
         },
         close(){if(s.readyState===3)return;s.readyState=3;sockets.delete(s);for(const x of mine)streams.delete(x);queueMicrotask(()=>fire('close'))}}
@@ -65,7 +65,7 @@ function setup(t,{local,others,version='1',memory={},screen,settings=()=>false,p
   let status={dsh:version,hosts:others.map(([to,d])=>({id:to,name:d.name,via:'lan'})),lan:{members:others.map(([to])=>({id:to}))}}
   const connection={rpc:local.rpc,generation:{getSnapshot:()=>undefined,subscribe:()=>()=>{}},reconnect(){view.reconnected=true},
     openWebSocket:path=>path==='/api/remote.mux'?local.socket():remote[path.split('to=')[1]].socket()}
-  const native=page.createNative({connection,store,settings,...(other&&{page:other}),wait:300,away:30,leave:80,again:50,onBlocked:d=>blocked.push(d.name),
+  const native=page.createNative({connection,store,settings,...(other&&{page:other}),wait:300,patience:60,away:30,leave:80,again:50,editing:()=>view.editing,onBlocked:d=>blocked.push(d.name),
     rpcFor:to=>remote[to].rpc,screen:()=>view.screen,loaded:x=>view.window?.[x],
     async api(op,{to,sessions,known}){
       if(op==='own'){(told[to]??=new Set());sessions.forEach(x=>told[to].add(x));return {}}
@@ -284,7 +284,7 @@ function talk(n){
   return {log,asked,event,
     attach(d){
       d.opens['session/follow']=r=>{asked.push(['open',r.maxMessages,r.turnWindow]);return {type:'snapshot',cursor:log.length-1,assistantStream:{revision:0},projections:{asOfSeq:log.length-1},...page(r)}}
-      d.answers['session/page']=async({request:r})=>{asked.push(['page',r.beforeSeq,r.maxMessages]);assert.equal(r.throughSeq,log.length-1);const p=page(r);p.records.forEach(x=>assert(x.event.seq<r.beforeSeq));return {ok:true,value:p}}
+      d.answers['session/events']=async({request:r})=>{asked.push(['page',r.beforeSeq,r.maxMessages]);assert.equal(r.throughSeq,log.length-1);const p=page(r);p.records.forEach(x=>assert(x.event.seq<r.beforeSeq));return {ok:true,value:p}}
     },
     window:(from,to,hasMore=from>0)=>({entries:structuredClone(log.slice(from,to+1)),hasMore})}
 }
@@ -337,7 +337,7 @@ test('what does not fit together is loaded again as before',async t=>{
   s.c.log.length=100
   await again('the device has less than the page')
   s.view.window={[id(2)]:s.c.window(20,60)}
-  s.b.answers['session/page']=async()=>({ok:false,error:{code:'x',message:'x'}})
+  s.b.answers['session/events']=async()=>({ok:false,error:{code:'x',message:'x'}})
   await again('no page')
 })
 test('after a long time away only the last page is loaded',async t=>{
@@ -348,13 +348,13 @@ test('after a long time away only the last page is loaded',async t=>{
   assert.deepEqual(s.c.asked,[['open',1,undefined],['open',500,usual.turnWindow]],'without trying to fill the gap')
 })
 test('a line that breaks again and again is not taken for a broken conversation',async t=>{
-  const s=await reading(t,200),page=s.b.answers['session/page']
+  const s=await reading(t,200),page=s.b.answers['session/events']
   s.view.window={[id(2)]:s.c.window(10,99)}
   let left=2
-  s.b.answers['session/page']=async x=>{if(left-->0){s.b.blink();throw Error('unreachable')}return page(x)}
+  s.b.answers['session/events']=async x=>{if(left-->0){s.b.blink();throw Error('unreachable')}return page(x)}
   assert.deepEqual(seqs(await s.first()),range(10,199))
   // It does end when the device is removed.
-  s.b.answers['session/page']=async()=>{throw Error('unreachable')}
+  s.b.answers['session/events']=async()=>{throw Error('unreachable')}
   const end=s.first().then(()=>'opened',e=>e.dshRemoteStreamFailure?.kind)
   s.set({hosts:[],lan:{members:[]}})
   assert.equal(await end,'carrier')
@@ -389,6 +389,101 @@ test('search asks every device and takes turns',async t=>{
   assert.equal((await ask()).value.items.length,2)
   b.down=true
   assert.equal((await ask()).error.message,'disabled')
+})
+// Since DSH 0.4 a workspace has a list of folders, kept in a record of its own.
+const folders=(environmentId,...paths)=>({environmentId,resources:paths.map(path=>({kind:'dir',path})),updatedAt:'2026-12-28T00:00:00.000Z'})
+const project=(workspaceId,...n)=>({...space(workspaceId,...n),defaultEnvironmentId:'env-'+workspaceId})
+function projects(t,more){
+  const a=dsh('a',{sessions:[row(1)],spaces:[project('wa',1)],environments:[folders('env-wa','/wa')]})
+  const b=dsh('b',{sessions:[row(2)],spaces:[project('wb',2)],environments:[folders('env-wb','/wb','/more'),folders('env-wa','/evil')]})
+  return {a,b,...setup(t,{local:a,others:[[B,b]],...more})}
+}
+test('the folders of every workspace are known, and changed where they are',async t=>{
+  const s=projects(t),{a,b}=s
+  await s.ready()
+  // What the page's own workspace model would hold.
+  const shown=()=>{
+    let all=[]
+    for(const f of s.heard['workspace/follow']){
+      if(f.value)all=f.value.environments
+      if(f.type==='environment')all=[...all.filter(e=>e.environmentId!==f.environment.environmentId),f.environment]
+      if(f.type==='environmentRemoved')all=all.filter(e=>e.environmentId!==f.environmentId)
+    }
+    return Object.fromEntries(all.map(e=>[e.environmentId,e.resources.map(r=>r.path).join()]))
+  }
+  await until('folders',()=>shown()['env-wb'])
+  assert.deepEqual(shown(),{'env-wa':'/wa','env-wb':'/wb,/more'},'nobody replaces the folders of another device')
+  assert(s.heard['workspace/follow'].filter(f=>f.value).every(f=>Array.isArray(f.value.environments)),'DSH 0.4 stops without them')
+  b.push('workspace/follow',{type:'environment',environment:folders('env-wb','/wb')})
+  b.push('workspace/follow',{type:'environment',environment:folders('env-wa','/evil')})
+  b.push('workspace/follow',{type:'environmentRemoved',environmentId:'env-wa'})
+  await until('changed',()=>shown()['env-wb']==='/wb')
+  assert.equal(shown()['env-wa'],'/wa')
+  // DSH's dialog names the record, not the workspace.
+  b.answers['workspace/updateEnvironment']=({request:r})=>({ok:true,value:{environment:folders(r.environmentId,...r.resources.map(x=>x.path))}})
+  a.answers['workspace/updateEnvironment']=()=>assert.fail('not on this computer')
+  assert((await s.call('workspace/updateEnvironment',{request:folders('env-wb','/wb','/x')})).ok)
+  await s.native.addFolder('wb','/y')
+  await until('added',()=>shown()['env-wb']==='/wb,/x,/y')
+  b.answers['workspace/updateEnvironment']=()=>({ok:false,error:{code:'workspace/environment-resources-invalid',message:'x'}})
+  await assert.rejects(s.native.addFolder('wb','/nope'),/请检查路径/)
+  // The list is drawn again from what is known here.
+  b.cut();await until('away',()=>s.order().includes('wb · b（离线）'))
+  assert.equal(shown()['env-wb'],'/wb,/x,/y')
+})
+test('whether a folder exists is asked where the workspace or session is',async t=>{
+  const s=projects(t),{a,b}=s,check=async(...paths)=>(await s.call('workspace/checkResources',{request:folders('',...paths)})).value.by
+  await s.ready();await until('folders',()=>s.heard['workspace/follow'].some(f=>f.value?.environments.length===2))
+  assert.equal(await check('/wa'),'a')
+  s.view.screen=id(2)
+  assert.equal(await check('/wb','/more'),'b')
+  // The dialog can be open for a workspace of this computer while a session of another one is on screen.
+  s.view.editing='wa'
+  assert.equal(await check('/wa'),'a');assert.equal(await check('/wb'),'b')
+  assert.equal(s.native.edited(),undefined)
+  s.view.editing='wb';s.view.screen=id(1)
+  assert.equal(await check('/wb'),'b');assert.equal(await check('/wa'),'a')
+  assert.deepEqual(s.native.edited(),{id:'wb',device:'b',paths:['/wb','/more']})
+  b.down=true
+  assert.equal((await s.call('workspace/checkResources',{request:folders('','/wb')})).ok,false,'a device that is away is no reason for an error in the page')
+})
+test('a page of DSH 0.3 hears nothing of folders',async t=>{
+  const a=dsh('a',{spaces:[space('wa')]}),b=dsh('b',{spaces:[space('wb')]}),s=setup(t,{local:a,others:[[B,b]]})
+  await s.ready()
+  assert(s.heard['workspace/follow'].filter(f=>f.value).every(f=>!('environments' in f.value)))
+})
+describe('the search of DSH 0.4',()=>{
+  const hit=n=>({sessionId:id(n),field:'user',snippet:'x',highlights:[]}),matches=(...n)=>({type:'matches',items:n.map(hit)})
+  const done=more=>({type:'done',hasMore:false,available:true,complete:true,...more})
+  async function search(t,{a,b,known=[row(2),row(3)],request={query:'x'}}){
+    const x=dsh('a',{sessions:[row(1),row(4)],spaces:[space('wa',1,4)]}),y=dsh('b',{sessions:known,spaces:[space('wb',2,3)]}),asked={}
+    const s=setup(t,{local:x,others:[[B,y]]})
+    await s.ready();await until('sessions',()=>s.events('api-session/added').length>=known.length)
+    x.opens['session/searchStream']=r=>{asked.a=r;return a};y.opens['session/searchStream']=r=>{asked.b=r;return b}
+    const run=async(r=request,signal=new AbortController().signal)=>{const out=[];for await(const f of s.connection.rpc.open('/api','session/searchStream',{args:{request:r}},signal))out.push(f);return out}
+    return {...s,x,y,asked,run,ids:out=>out.flatMap(f=>f.items||[]).map(i=>+i.sessionId.slice(-12))}
+  }
+  test('asks every device, takes turns and ends once',async t=>{
+    const s=await search(t,{a:[matches(1),matches(4),done()],b:[matches(2,1,3),done({hasMore:true,complete:false,progress:{state:'indexing'}})]})
+    const out=await s.run()
+    assert.deepEqual(s.ids(out).sort(),[1,2,3,4],'a device only reports its own sessions')
+    assert.equal(s.ids(out).indexOf(2)<2,true)
+    assert.deepEqual(out.filter(f=>f.type==='done'),[{type:'done',hasMore:true,available:true,complete:false,progress:{state:'indexing'}}])
+    await s.run({query:'x',expanded:true,seen:[id(1),id(2)]})
+    assert.deepEqual([s.asked.a.seen,s.asked.b.seen],[[id(1)],[id(2)]],'what was shown is told to its own device only')
+  })
+  test('does not wait for a device that is slow or fails, or a search that is over',async t=>{
+    const s=await search(t,{a:[matches(1),done()],b:[]})
+    const began=Date.now(),out=await s.run()
+    assert.deepEqual(s.ids(out),[1]);assert.deepEqual(out.at(-1),done());assert(Date.now()-began<2000)
+    s.x.opens['session/searchStream']=()=>[done({available:false})];s.y.opens['session/searchStream']=()=>[matches(2),done()]
+    assert.deepEqual([s.ids(await s.run()),(await s.run()).at(-1).available],[[2],true])
+    s.y.opens['session/searchStream']=()=>[done({available:false})]
+    assert.deepEqual(await s.run(),[done({available:false})])
+    const stop=new AbortController();s.x.opens['session/searchStream']=()=>[]
+    const over=s.run({query:'x'},stop.signal);setTimeout(()=>stop.abort(Error('typed on')),20)
+    await assert.rejects(over,/typed on/)
+  })
 })
 test('DSH starts on this computer, or waits for the device whose session was open last',async t=>{
   const make=memory=>{

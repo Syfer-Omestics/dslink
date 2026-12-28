@@ -369,7 +369,7 @@ window.__ModuleLoader__.load({id:'dsh-dslink',chunk:'client.ui.js',factory:requi
     const data=follow(status.subscribe,status.get),{set}=status,states=useNative()
     const [catalogs,catalog]=state({}),[dialog,show]=state(''),[err,fail]=state('')
     const [mount,place]=state(null),[target,select]=state(null),[fold,collapse]=state({}),[more,expand]=state({})
-    const [destination,choose]=state(''),[path,edit]=state(''),[rev,refresh]=state(0)
+    const [destination,choose]=state(''),[path,edit]=state(''),[rev,refresh]=state(0),[project,extend]=state()
     const seq=ref(0),current=ref(null)
     current.current=target
     function close(){select(null)}
@@ -393,6 +393,26 @@ window.__ModuleLoader__.load({id:'dsh-dslink',chunk:'client.ui.js',factory:requi
       const above=mount.getBoundingClientRect().top-box.getBoundingClientRect().top+box.scrollTop
       document.documentElement.style.setProperty('--dl-room',Math.round(above+own.offsetHeight+16)+'px')
     })
+    // DSH's folder picker shows the folders of this computer. For a workspace of another device, ask for a path there.
+    effect(()=>{
+      if(!native)return
+      const press=e=>{
+        const list=e.target.closest?.('button')?.previousElementSibling
+        const w=list?.matches('ul:has(> [data-project-folder])')&&native.edited()
+        if(!w)return
+        e.preventDefault();e.stopPropagation()
+        const shown=[...list.children].map(row=>row.querySelector('[title]')?.title)
+        if(shown.join('\n')!==w.paths.join('\n'))return services('contextMenus')?.notify('请先保存对目录的修改，再添加文件夹')
+        extend(w);edit('');fail('');show('folder')
+      }
+      window.addEventListener('click',press,true)
+      return ()=>window.removeEventListener('click',press,true)
+    },[])
+    async function addFolder(){
+      if(!path.trim())return
+      try{await native.addFolder(project.id,path.trim());show('');fail('')}
+      catch(e){fail('添加失败。'+(e.message||'请重试。'))}
+    }
     // The connection is kept for a while when a device drops out, so the open window is too.
     effect(()=>{
       const to=current.current?.host
@@ -486,14 +506,25 @@ window.__ModuleLoader__.load({id:'dsh-dslink',chunk:'client.ui.js',factory:requi
     const empty=h('div',{className:'dl-path'},mates.length||data.lan?.running?'暂无其他设备在线':data.error||data.problem||(data.self?'暂无可访问的在线设备':'等待 SSH 连接…'))
     const list=wide&&mount&&createPortal(h('section',{className:'dl dl-list','aria-label':'远程设备','data-projects':projects.length&&!fold.all?'':undefined},header,!fold.all&&(devices.length||projects.length?[devices.length>0&&h('div',{key:'devices',className:'dl-devices'},devices),...projects]:empty)),mount)
     const btn=(label,onClick,primary)=>h('button',{className:'dl-button'+(primary?' dl-primary':''),onClick},label)
-    const modal=dialog&&createPortal(h('div',{className:'dl dl-dialog',onClick:()=>show('')},
+    const keys=e=>{
+      if(dialog!=='folder')return
+      // DSH's own dialog is open below and would take them.
+      e.stopPropagation()
+      if(e.nativeEvent.isComposing)return
+      if(e.key==='Escape')show('')
+      if(e.key==='Enter'&&e.target.tagName==='INPUT')addFolder()
+    }
+    const modal=dialog&&createPortal(h('div',{className:'dl dl-dialog',onClick:()=>show(''),onKeyDown:keys},
       h('div',{className:'dl-box',role:'dialog','aria-modal':true,onClick:e=>e.stopPropagation()},
-        h('div',{className:'dl-bar'},h(Logo,{width:32}),h('strong',{className:'dl-text'},dialog==='add'?'添加远程目录':'连接与共享'),action('关闭','close',()=>show(''))),
+        h('div',{className:'dl-bar'},h(Logo,{width:32}),h('strong',{className:'dl-text'},dialog==='add'?'添加远程目录':dialog==='folder'?'添加 '+project.device+' 上的文件夹':'连接与共享'),action('关闭','close',()=>show(''))),
         dialog==='add'?(hosts.length?h(R.Fragment,null,
           h('select',{'aria-label':'远程主机',value:destination,onChange:e=>choose(e.target.value)},...hosts.map(d=>h('option',{value:d.id,key:d.id},d.name))),
           h('input',{autoFocus:true,'aria-label':'远程目录',placeholder:'远程已有目录的绝对路径',value:path,onChange:e=>edit(e.target.value)}),
           h('p',null,'该目录须已在目标主机上存在。添加后会打开远端会话。'),
           btn('添加并打开',()=>{if(path.trim()&&byId[destination])add(destination,path.trim())},true)):empty):
+        dialog==='folder'?h(R.Fragment,null,
+          h('input',{autoFocus:true,'aria-label':'远程文件夹',placeholder:'文件夹在 '+project.device+' 上的绝对路径',value:path,onChange:e=>edit(e.target.value)}),
+          h('p',null,'添加后立即保存，已有会话从下一轮开始使用。'),btn('添加',addFolder,true)):
         h(R.Fragment,null,
           mates.length>0&&h('p',null,'局域网 · 与 '+mates.length+' 台设备互相共享（'+mates.map(m=>m.name).join('、')+'），可在 设置 → DSLINK 中移除'),
           h('p',null,data.self?'公网 · 本机名为 '+data.self+'，在线 '+data.online.length+' 台':'公网 · '+(data.error||data.problem||'正在连接')),

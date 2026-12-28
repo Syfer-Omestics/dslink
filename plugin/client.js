@@ -149,10 +149,11 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
      screen()     the session of the main view
      page()       whether another page, such as the plugins, is in its place. Those describe this computer
      settings()   whether DSH's settings are open
+     editing()    the workspace whose name and folders are being edited in DSH's dialog
      restart()    makes DSH open its own streams again
      store        remembers which device was on screen and how devices are mixed in the sidebar
      loaded(id)   the part of a conversation that DSH has on this page: {entries,hasMore} */
-  function createNative({connection,rpcFor,api,status,screen,loaded=()=>undefined,settings=()=>false,store=new Map(),restart=()=>{},page=()=>false,onBlocked=()=>{},wait=4000,away=3000,leave=30000,again=60000}){
+  function createNative({connection,rpcFor,api,status,screen,loaded=()=>undefined,settings=()=>false,editing=()=>undefined,store=new Map(),restart=()=>{},page=()=>false,onBlocked=()=>{},wait=4000,patience=800,away=3000,leave=30000,again=60000}){
     const before=connection.rpc.dslink,home=before?.home||connection.rpc
     const known=new Map(),owner=new Map(),asked=new Map(),watchers=new Set(),trace=[]
     const listeners=Object.fromEntries(MERGED.map(x=>[x,new Set()]))
@@ -207,12 +208,18 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
       return out
     }
     const all=()=>[mine,...devices()]
-    const base=()=>({items:arranged(),archivedSessionIds:all().flatMap(d=>d.archived),pinnedSessionIds:all().flatMap(d=>d.pinned)})
+    // Since 0.4 the folders of a workspace are a record of their own, called its environment. An older page is not told.
+    const base=()=>({items:arranged(),archivedSessionIds:all().flatMap(d=>d.archived),pinnedSessionIds:all().flatMap(d=>d.pinned),
+      ...mine.environments&&{environments:all().flatMap(d=>d.environments||[])}})
     // Sets and orders are always sent whole, so they have to cover every device.
     const whole=type=>type==='order'?{type,workspaceIds:arranged().map(w=>w.workspaceId)}
       :type==='archived'?{type,archivedSessionIds:base().archivedSessionIds}:{type,pinnedSessionIds:base().pinnedSessionIds}
     const redraw=()=>tell('workspace/follow',{type:'replace',value:base()})
     const sorted=(items,ids)=>ids.map(id=>items.find(w=>w.workspaceId===id)).filter(Boolean)
+    function keep(o,environment){
+      o.environments=[...(o.environments||[]).filter(e=>e.environmentId!==environment.environmentId),environment]
+      return {type:'environment',environment}
+    }
     // Takes one frame of a device's workspaces into account. Returns what the page should hear.
     function follow(o,f,d){
       const mineOnly=ids=>d?ids.filter(id=>claim(d,id)):(ids.forEach(id=>claim(undefined,id)),ids)
@@ -221,6 +228,7 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
         for(const w of v.items)mineOnly([w.workspaceId,...w.sessionIds])
         o.items=d?v.items.filter(w=>of(w.workspaceId)===d):v.items
         o.archived=mineOnly(v.archivedSessionIds);o.pinned=mineOnly(v.pinnedSessionIds)
+        o.environments=v.environments?.filter(e=>mineOnly([e.environmentId]).length)
         return [{type:d?'replace':f.type,value:base()}]
       }
       if(f.type==='upsert'){
@@ -233,6 +241,12 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
       if(f.type==='remove'){
         if(d&&of(f.workspaceId)!==d)return []
         o.items=o.items.filter(x=>x.workspaceId!==f.workspaceId)
+        return [f]
+      }
+      if(f.type==='environment')return mineOnly([f.environment.environmentId]).length?[keep(o,f.environment)]:[]
+      if(f.type==='environmentRemoved'){
+        if(d&&of(f.environmentId)!==d)return []
+        o.environments=o.environments?.filter(e=>e.environmentId!==f.environmentId)
         return [f]
       }
       if(f.type==='order')o.items=sorted(o.items,f.workspaceIds)
@@ -501,8 +515,53 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
         }
       }finally{listeners[endpoint].delete(q);stop.abort(Error('DSLINK: stream closed'))}
     }
+    /* The search of DSH 0.4 and later. Every device searches its own sessions and reports them in batches, best first.
+       The scores of different devices cannot be compared, so they take turns. A device that is slow to begin has its
+       results added behind, and one that does not finish is left out. */
+    async function* searching(endpoint,payload,signal){
+      const far=devices().filter(d=>!d.offline),request=payload.args.request
+      if(!far.length)return yield* here.open(endpoint,payload,signal)
+      const stop=new AbortController(),both=AbortSignal.any([signal,stop.signal]),news=queue()
+      const lanes=[undefined,...far].map(d=>({d,items:[]}))
+      let early=true,late=false
+      const timers=[setTimeout(()=>{early=false;news.push()},patience),setTimeout(()=>{late=true;news.push()},wait)]
+      async function run(lane){
+        const {d}=lane,seen=request.seen?.filter(id=>of(id)===d)
+        try{
+          for await(const f of (d?.link||here).open(endpoint,{args:{...payload.args,request:{...request,...seen&&{seen}}}},both)){
+            if(f.type==='done'){lane.done=f;break}
+            // A session that is not in the list yet cannot be shown.
+            lane.items.push(...d?f.items.filter(x=>of(x.sessionId)===d):f.items)
+            lane.begun=true
+            news.push()
+          }
+        }catch(e){lane.error=e}
+        lane.over=true
+        news.push()
+      }
+      try{
+        lanes.forEach(run)
+        for(;;){
+          if(!early||lanes.every(l=>l.begun||l.over)){
+            const items=[],rounds=Math.max(...lanes.map(l=>l.items.length))
+            for(let i=0;i<rounds;i++)for(const l of lanes)if(l.items[i])items.push(l.items[i])
+            for(const l of lanes)l.items=[]
+            if(items.length)yield {type:'matches',items}
+            if(lanes[0].over&&(late||lanes.every(l=>l.over)))break
+          }
+          await news.next()
+        }
+        signal.throwIfAborted()
+        const done=lanes.map(l=>l.done).filter(Boolean),able=done.filter(f=>f.available)
+        if(!done.length)throw lanes[0].error
+        if(!able.length)return yield done[0]
+        const behind=able.find(f=>!f.complete)
+        yield {type:'done',hasMore:able.some(f=>f.hasMore),available:true,complete:!behind,...behind?.progress&&{progress:behind.progress}}
+      }finally{timers.forEach(clearTimeout);stop.abort(Error('DSLINK: search ended'))}
+    }
     function open(channel,endpoint,payload,signal,uplink){
       reached.add(endpoint)
+      if(endpoint==='session/searchStream'){note('merged',endpoint);return searching(endpoint,payload,signal)}
       if(Object.hasOwn(listeners,endpoint)){note('merged',endpoint);return merged(endpoint,payload,signal)}
       const d=personal.test(endpoint)?undefined:locate(payload?.args)
       note(d?.name||'local',endpoint,'stream')
@@ -536,7 +595,7 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
       for(let asked=0;seqOf(records[0])>have.last;){
         const beforeSeq=seqOf(records[0]),maxMessages=asked+1+Math.ceil((beforeSeq-have.last)*share)
         if((asked+=maxMessages)>MOST)return
-        const r=await d.rpc.call('/api','session/page',{args:{request:{address,throughSeq:frame.cursor,beforeSeq,maxMessages}}},signal).catch(()=>{throw lost()})
+        const r=await d.rpc.call('/api','session/events',{args:{request:{address,throughSeq:frame.cursor,beforeSeq,maxMessages}}},signal).catch(()=>{throw lost()})
         if(!r.ok||!r.value.records.length)return
         records=[...r.value.records,...records]
       }
@@ -578,6 +637,13 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
     function elsewhere(args){
       const path=JSON.stringify(args).match(/"cwd":("(?:[^"\\]|\\.)*")/)?.[1],cwd=path&&JSON.parse(path)
       return locate(args)||cwd&&!mine.items.some(w=>w.path===cwd)&&devices().find(d=>d.items.some(w=>w.path===cwd))||undefined
+    }
+    const resources=(o,w)=>o.environments?.find(e=>e.environmentId===w?.defaultEnvironmentId)?.resources||[]
+    // DSH asks whether folders exist by their path alone. They are those of the workspace being edited, or else those
+    // of the session on screen.
+    function foldersOf(paths){
+      const id=editing(),d=of(id),w=id&&(d||mine).items.find(w=>w.workspaceId===id)
+      return w&&(paths.includes(w.path)||resources(d||mine,w).some(r=>paths.includes(r.path)))?d:viewed()
     }
     async function search(channel,endpoint,payload,signal){
       const far=devices().filter(d=>!d.offline)
@@ -634,6 +700,12 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
           return refused(d)
         }
       }
+      if(endpoint==='workspace/checkResources'){
+        const d=foldersOf(args.request.resources.map(r=>r.path))
+        note(d?.name||'local',endpoint)
+        try{return await (d?.rpc||home).call(channel,endpoint,payload,signal)}
+        catch(e){if(!d||signal?.aborted)throw e;return {ok:false,error:{code:'gateway/internal',message:'暂时无法连接 '+d.name,details:{}}}}
+      }
       if(endpoint==='session/search')return search(channel,endpoint,payload,signal)
       if(endpoint==='workspace/insertBefore')return move(channel,endpoint,payload,signal)
       const open=catalogs.has(endpoint)&&settings(),d=personal.test(endpoint)?undefined:catalogs.has(endpoint)?open?undefined:current():locate(args)
@@ -657,6 +729,7 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
       if(endpoint.startsWith('workspace/')){
         const v={...r.value},o=d||mine
         if(v.workspace){claim(d,v.workspace.workspaceId);if(d)v.workspace=d.view(v.workspace)}
+        if(v.environment)keep(o,v.environment)
         if(v.archivedSessionIds){o.archived=v.archivedSessionIds;v.archivedSessionIds=base().archivedSessionIds}
         if(v.pinnedSessionIds){o.pinned=v.pinnedSessionIds;v.pinnedSessionIds=base().pinnedSessionIds}
         return {ok:true,value:v}
@@ -720,6 +793,19 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
         for(const out of follow(d,{type:'upsert',workspace:r.value.workspace},d))tell('workspace/follow',out)
         return r.value.workspace.workspaceId
       },
+      // The workspace of another device that DSH's dialog is editing, with the folders it has there.
+      edited(){
+        const id=editing(),d=of(id),w=d?.items.find(w=>w.workspaceId===id)
+        return w&&{id,device:d.name,paths:resources(d,w).map(r=>r.path)}
+      },
+      // DSH's own folder picker shows the folders of this computer. Here the other device looks for the path instead.
+      async addFolder(id,path){
+        const d=of(id),w=d?.items.find(w=>w.workspaceId===id),now=d?resources(d,w):[]
+        if(!now.length)throw Error('这个工作区已不在列表中。')
+        const r=await call('/api','workspace/updateEnvironment',{args:{request:{environmentId:w.defaultEnvironmentId,resources:[...now,{kind:'dir',path}]}}})
+        if(!r.ok)throw Error(r.error.code==='workspace/environment-resources-invalid'?'请检查路径是否存在、是否已经添加过。':r.error.message)
+        tell('workspace/follow',{type:'environment',environment:r.value.environment})
+      },
       close(){
         closed=true
         unsubscribe();clearInterval(recalling)
@@ -734,9 +820,21 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
     const {installConnection}=require('@deepseek-ai/dsh-client-connection/client')
     let native,list,screen,menu
     const memory={get(k){try{return localStorage.getItem(k)||undefined}catch{}},set(k,v){try{localStorage.setItem(k,v)}catch{}},delete(k){try{localStorage.removeItem(k)}catch{}}}
+    // DSH's dialog for the name and folders of a workspace. It tells which one only by what it shows, and the user can
+    // change that, so it is looked up when the dialog opens. DSH checks the folders at that moment.
+    let dialog,edited
+    function editing(){
+      const list=document.querySelector('[role="dialog"] ul:has(> [data-project-folder])')
+      if(list!==dialog){
+        dialog=list
+        const title=list?.closest('[role="dialog"]').querySelector('input')?.value,path=list?.querySelector('[data-project-folder] [title]')?.title
+        edited=list?ctx.get('workspaces')?.list.getSnapshot().items.find(w=>w.title===title&&w.path===path)?.workspaceId:undefined
+      }
+      return edited
+    }
     const elsewhere=(d,why='它在 '+d.name+' 上，不能用本机的应用打开')=>ctx.get('contextMenus')?.notify(why)
     native=createNative({connection:ctx.get('connection'),api,status,store:memory,onBlocked:elsewhere,restart:()=>ctx.get('remote')?.streams?.reconnect?.(),
-      settings:()=>!!document.querySelector('[data-shortcut-modal="settings"]'),
+      settings:()=>!!document.querySelector('[data-shortcut-modal="settings"]'),editing,
       page:()=>(ctx.get('layout')?.panelInfo?.getSnapshot().activePanelId??null)!==null,
       screen(){
         const now=ctx.get('sessions')?.list.getSnapshot()

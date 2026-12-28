@@ -3,14 +3,16 @@ const label=(x,fallback)=>typeof x==='string'&&cleanLine(x)?truncateChars(cleanL
 import http from 'node:http'
 import {createHash,randomBytes} from 'node:crypto'
 
+// The folder new sessions of a workspace start in. Since DSH 0.4 it is kept apart from the workspace.
+export const folderOf=(registry,w)=>w.path??registry.environments.mainDirectory(w.defaultEnvironmentId)
 // Only return sidebar metadata. No model credentials, conversations, file contents or config.
-export function catalogRows(workspaces, archived, items) {
+export function catalogRows(workspaces, archived, items, folder=w=>w.path) {
   const hidden=new Set(archived)
   const byId=new Map(items.filter(s=>!s.parentSessionId && !hidden.has(s.sessionId))
     .map(s=>[s.sessionId,{id:s.sessionId,title:label(s.projections?.values?.title,s.blank?'新会话':'未命名会话'),
       time:s.updatedAt,running:s.running,blank:s.blank}]))
   return workspaces.map(w=>({
-    id:w.id,title:label(w.title,'未命名项目'),path:w.path,
+    id:w.id,title:label(w.title,'未命名项目'),path:folder(w),
     sessions:[...w.sessionIds].map(id=>byId.get(id)).filter(Boolean).sort((a,b)=>b.time-a.time)
   }))
 }

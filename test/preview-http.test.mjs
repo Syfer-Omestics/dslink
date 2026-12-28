@@ -190,16 +190,16 @@ test('pages that refuse to be embedded, or want a login, are explained and not f
 })
 
 test('a page that refuses to be embedded from the start ends the preview, a frame inside a page does not',async t=>{
-  const gone=async({a,b,p})=>{
+  const gone=async({a,b,dev,p})=>{
     const s=await until('ended',()=>p.state().state==='closed'&&p.state());assert.equal(s.reason,'framing')
-    await until('released',()=>!b.shows.status().visitors.length);assert.deepEqual([a.views.ports(),a.views.active()],[[],0])
+    await until('released',()=>!b.shows.status().visitors.length&&dev.sockets.size===0);assert.deepEqual([a.views.ports(),a.views.active()],[[],0])
   }
   for(const h of [{'x-frame-options':'DENY'},{'x-frame-options':'SAMEORIGIN'},{'content-security-policy':"default-src 'self'; frame-ancestors 'none'"}]){
     const x=await open(t,(q,s)=>q.url==='/'?s.writeHead(302,{location:'/home'}).end():s.writeHead(200,{...h,'content-length':9}).write('part')) // never finishes
     assert.equal((await x.p.get('/',{headers:doc})).status,302);assert.equal(x.p.state().state,'connecting','a redirect is not a page yet')
     const r=await x.p.get('/home',{headers:doc})
     for(const k in h)assert.equal([r.headers[k]].flat()[0],h[k]);assert.equal(r.body,'')
-    await gone(x);assert.equal(x.dev.sockets.size,0)
+    await gone(x)
   }
   const {b,p}=await open(t,(q,s)=>s.writeHead(200,q.url==='/inner'?{'x-frame-options':'DENY'}:{}).end('x'))
   assert.equal((await p.get('/',{headers:doc})).body,'x');assert.equal((await p.get('/inner',{headers:doc})).headers['x-frame-options'],'DENY')

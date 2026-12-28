@@ -237,7 +237,7 @@ window.__ModuleLoader__.load({id:'dsh-dslink',chunk:'client.preview.js',factory:
       sandbox:'allow-scripts allow-same-origin allow-forms',onLoad:tab.loaded})
   }
   const listFor=()=>follow(native?native.subscribe:()=>()=>{},native?native.list:()=>undefined)
-  const way=via=>via==='lan'?'局域网直连':via==='cloud'?'公网中转':''
+  const way=via=>via==='lan'?'局域网直连':via==='ssh'?'SSH':via==='cloud'?'公网中转':''
   function left(ms){const s=Math.ceil(ms/1000);return s>90?Math.ceil(s/60)+' 分钟':s+' 秒'}
 
   function Form({tab,device,info,project,draft,params}){

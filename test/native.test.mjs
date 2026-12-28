@@ -9,7 +9,8 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {setTimeout as sleep} from 'node:timers/promises'
 import {createNative,dshVersion} from '../plugin/native.js'
-import {sessionChanges} from '../plugin/catalog.js'
+import {compareHistory,HISTORY} from '../plugin/history.js'
+import {sessionPage,PAGES,sessionChanges} from '../plugin/catalog.js'
 import {device,freePort,until} from './devices.mjs'
 let page
 new Function('window','location',readFileSync(new URL('../plugin/client.js',import.meta.url),'utf8'))(
@@ -60,17 +61,18 @@ function dsh(name,{sessions=[],spaces=[],environments}){
     blink(){for(const s of [...sockets])s.close()}}
   return self
 }
-function setup(t,{local,others,version='1',memory={},screen,settings=()=>false,page:other}){
+function setup(t,{local,others,version='1',memory={},screen,settings=()=>false,coldAfter,page:other}){
   const remote=Object.fromEntries(others),readers=new Set(),told={},store=new Map(Object.entries(memory)),view={screen,versions:{}},blocked=[]
   let status={dsh:version,hosts:others.map(([to,d])=>({id:to,name:d.name,via:'lan'})),lan:{members:others.map(([to])=>({id:to}))}}
   const connection={rpc:local.rpc,generation:{getSnapshot:()=>undefined,subscribe:()=>()=>{}},reconnect(){view.reconnected=true},
     openWebSocket:path=>path==='/api/remote.mux'?local.socket():remote[path.split('to=')[1]].socket()}
-  const native=page.createNative({connection,store,settings,...(other&&{page:other}),wait:300,patience:60,away:30,leave:80,again:50,editing:()=>view.editing,onBlocked:d=>blocked.push(d.name),
+  const native=page.createNative({connection,store,settings,coldAfter,...(other&&{page:other}),wait:300,patience:60,away:30,leave:80,again:50,editing:()=>view.editing,onBlocked:d=>blocked.push(d.name),
     rpcFor:to=>remote[to].rpc,screen:()=>view.screen,loaded:x=>view.window?.[x],
-    async api(op,{to,sessions,known}){
+    async api(op,{to,sessions,known,page,range}){
       if(op==='own'){(told[to]??=new Set());sessions.forEach(x=>told[to].add(x));return {}}
-      if(op==='sessions')return remote[to].compare(known)
-      return remote[to].down?{problem:'off'}:{id:to,dsh:view.versions[to]||'1',capabilities:remote[to].compare&&['sessions.changes.v1']}
+      if(op==='sessions')return remote[to].compare(known,page)
+      if(op==='history')return remote[to].history(range)
+      return remote[to].down?{problem:'off'}:{id:to,dsh:view.versions[to]||'1',capabilities:remote[to].features??(remote[to].compare&&['sessions.changes.v1'])}
     },
     status:{get:()=>status,subscribe:f=>{readers.add(f);return ()=>readers.delete(f)}}})
   const stop=new AbortController(),heard=Object.fromEntries(['$events','workspace/follow','session/control','sessionStatus/follow'].map(x=>[x,[]]))
@@ -279,7 +281,7 @@ function talk(n){
     let from=beforeSeq,left=maxMessages
     while(from>0&&left>0)if(/message/.test(log[--from].event.type))left--
     const records=structuredClone(log.slice(from,beforeSeq))
-    return {records,hasMore:from>0}
+    return {records,hasMore:from>0,cursor:log.length-1}
   }
   return {log,asked,event,
     attach(d){
@@ -289,14 +291,126 @@ function talk(n){
     window:(from,to,hasMore=from>0)=>({entries:structuredClone(log.slice(from,to+1)),hasMore})}
 }
 const usual={maxMessages:500,turnWindow:{minMessages:50,minTurns:2}},seqs=f=>f.records.map(x=>x.event.seq),range=(a,b)=>Array.from({length:b-a+1},(_,i)=>a+i)
-async function reading(t,n){
+async function reading(t,n,verify=false){
   const a=dsh('a',{sessions:[row(1)],spaces:[space('wa',1)]}),b=dsh('b',{sessions:[row(2)],spaces:[space('wb',2)]}),c=talk(n)
   c.attach(b)
+  if(verify){
+    b.features=[HISTORY]
+    b.diffs=[]
+    b.history=async range=>{
+      const diff=await compareHistory({events:r=>({cursor:r.throughSeq,records:c.log.slice(0,r.beforeSeq)})},range)
+      b.diffs.push(diff.records.map(x=>x.event.seq))
+      return diff
+    }
+  }
   const s=setup(t,{local:a,others:[[B,b]]})
   await s.ready()
   const open=(address={kind:'session',sessionId:id(2)})=>s.connection.rpc.open('/api','session/follow',{args:{request:{address,activate:true,...usual}}},new AbortController().signal)
   return {...s,a,b,c,open,first:async address=>{for await(const f of open(address))return f}}
 }
+test('all retained events are verified, even away from the overlap, without reloading matches',async t=>{
+  const s=await reading(t,320,true)
+  const w=s.c.window(40,299)
+  w.entries.splice(32,1)
+  s.view.window={[id(2)]:w}
+  s.c.log[55]=s.c.event(55,{edited:true})
+  const f=await s.first()
+  assert.deepEqual(f.records,s.c.log.slice(40))
+  assert.deepEqual(s.b.diffs.flat(),[55,72,...range(300,317)])
+  assert.equal(f.hasMore,true)
+  s.c.log.length=170
+  assert.deepEqual((await s.first()).records,s.c.log.slice(40))
+  s.c.log.length=36
+  const rewound=await s.first()
+  assert.equal(rewound.cursor,35)
+  assert.equal(rewound.hasMore,false)
+  assert.deepEqual(rewound.records,s.c.log)
+  const missingFirst=s.c.window(1,33,false)
+  s.view.window={[id(2)]:missingFirst}
+  assert.deepEqual((await s.first()).records,s.c.log)
+})
+test('a failed range uses only its anchored page and rejects a changed cursor',async t=>{
+  const s=await reading(t,520,true)
+  s.view.window={[id(2)]:s.c.window(60,495)}
+  const history=s.b.history
+  s.b.history=range=>range.first===60?{error:'answer too large'}:history(range)
+  const repaired=await s.first()
+  assert.deepEqual(repaired.records,s.c.log.slice(60))
+  assert.deepEqual(s.c.asked.splice(0),[['open',1,undefined],['page',316,256]])
+  const page=s.b.answers['session/events']
+  s.b.answers['session/events']=async args=>{
+    const result=await page(args)
+    result.value.cursor++
+    return result
+  }
+  assert.deepEqual((await s.first()).records,s.c.log)
+  assert.deepEqual(s.c.asked.at(-1),['open',500,usual.turnWindow])
+})
+test('retained window recovers a gap over 500 messages in bounded intervals',async t=>{
+  const s=await reading(t,3000,true)
+  s.view.window={[id(2)]:s.c.window(0,199)}
+  const f=await s.first()
+  assert.deepEqual(f.records,s.c.log)
+  assert(s.b.diffs.length>10&&s.b.diffs.every(ids=>ids.length<=256))
+  assert.deepEqual(s.b.diffs.flat(),range(200,2997))
+  assert.deepEqual(s.c.asked,[['open',1,undefined]])
+})
+test('paged peers load one list page and prefetch tails without following inactive sessions',async t=>{
+  const a=dsh('a',{spaces:[]}),b=dsh('b',{spaces:[space('wb',...range(1,45))],sessions:range(1,45).map(i=>row(i))})
+  b.features=[PAGES,HISTORY]
+  const pages=[],reads=[]
+  b.compare=(known,page)=>{
+    const c=sessionPage(b.sessions,known,page,{list:()=>[],pinnedSessionIds:[],archivedSessionIds:[]})
+    pages.push(c.items.length)
+    return c
+  }
+  b.answers['session/events']=async({request})=>{
+    assert.equal(request.activate,undefined)
+    reads.push(request.address.sessionId)
+    return {ok:true,value:{records:talk(8).log,hasMore:false}}
+  }
+  const s=setup(t,{local:a,others:[[B,b]]})
+  await s.ready()
+  await until('one tail for each row',()=>reads.length===20)
+  assert.deepEqual(pages,[20])
+  assert(!b.calls.includes('session/follow stream'))
+  assert.equal(s.native.list()[0].more,true)
+  await Promise.all([s.native.more(B),s.native.more(B)])
+  await until('second page',()=>reads.length===40)
+  s.native.setPrefetch(false)
+  await s.native.more(B)
+  assert.equal(s.native.list()[0].more,false)
+  assert.equal(reads.length,40)
+  assert.deepEqual(pages,[20,20,5])
+  assert.equal(new Set(reads).size,40)
+})
+test('a long outage resets paging and resumes on the latest page even for a retained conversation',async t=>{
+  const a=dsh('a',{}),b=dsh('b',{spaces:[space('wb',...range(1,45))],sessions:range(1,45).map(i=>row(i))})
+  const knownSizes=[],c=talk(3000)
+  c.attach(b)
+  b.features=[PAGES,HISTORY]
+  b.compare=(known,page)=>{
+    knownSizes.push(Object.keys(known).length)
+    return sessionPage(b.sessions,known,page,{list:()=>[],pinnedSessionIds:[],archivedSessionIds:[]})
+  }
+  const s=setup(t,{local:a,others:[[B,b]],screen:id(14),coldAfter:0,memory:{'dslink-prefetch':'off'}})
+  await s.ready()
+  await s.native.more(B)
+  s.view.window={[id(14)]:c.window(0,199)}
+  b.blink()
+  await until('cold list',()=>knownSizes.length===3)
+  assert.deepEqual(knownSizes,[0,20,0])
+  const ids=(await s.call('session/list',{_request:{}})).value.items.map(x=>x.sessionId)
+  assert.equal(ids.length,20)
+  assert(ids.includes(id(14)))
+  const request={address:{kind:'session',sessionId:id(14)},...usual}
+  for await(const f of s.connection.rpc.open('/api','session/follow',{args:{request}},new AbortController().signal)){
+    assert.equal(f.cursor,2999)
+    assert(f.hasMore)
+    break
+  }
+  assert.deepEqual(c.asked,[['open',500,usual.turnWindow]])
+})
 test('after a lost connection a conversation gets what it missed and keeps what it had',async t=>{
   const s=await reading(t,400)
   assert.deepEqual(seqs(await s.first()),range(0,399),'nothing on the page yet: the usual page')
@@ -455,10 +569,11 @@ test('a page of DSH 0.3 hears nothing of folders',async t=>{
 describe('the search of DSH 0.4',()=>{
   const hit=n=>({sessionId:id(n),field:'user',snippet:'x',highlights:[]}),matches=(...n)=>({type:'matches',items:n.map(hit)})
   const done=more=>({type:'done',hasMore:false,available:true,complete:true,...more})
-  async function search(t,{a,b,known=[row(2),row(3)],request={query:'x'}}){
+  async function search(t,{a,b,known=[row(2),row(3)],features,request={query:'x'}}){
     const x=dsh('a',{sessions:[row(1),row(4)],spaces:[space('wa',1,4)]}),y=dsh('b',{sessions:known,spaces:[space('wb',2,3)]}),asked={}
     const s=setup(t,{local:x,others:[[B,y]]})
-    await s.ready();await until('sessions',()=>s.events('api-session/added').length>=known.length)
+    if(features){y.features=features;y.compare=(k,page)=>sessionPage(y.all||known,k,page,{list:()=>[],pinnedSessionIds:[],archivedSessionIds:[]})}
+    await s.ready();await until('sessions',()=>s.events('api-session/added').length>=Math.min(known.length,20))
     x.opens['session/searchStream']=r=>{asked.a=r;return a};y.opens['session/searchStream']=r=>{asked.b=r;return b}
     const run=async(r=request,signal=new AbortController().signal)=>{const out=[];for await(const f of s.connection.rpc.open('/api','session/searchStream',{args:{request:r}},signal))out.push(f);return out}
     return {...s,x,y,asked,run,ids:out=>out.flatMap(f=>f.items||[]).map(i=>+i.sessionId.slice(-12))}
@@ -483,6 +598,14 @@ describe('the search of DSH 0.4',()=>{
     const stop=new AbortController();s.x.opens['session/searchStream']=()=>[]
     const over=s.run({query:'x'},stop.signal);setTimeout(()=>stop.abort(Error('typed on')),20)
     await assert.rejects(over,/typed on/)
+  })
+  test('brings sessions into the list that were not loaded yet',async t=>{
+    const many=Array.from({length:60},(_,i)=>row(100+i))
+    const s=await search(t,{a:[done()],b:[matches(100,103),done()],known:many,features:['sessions.pages.v1']})
+    const listed=()=>new Set(s.events('api-session/added').map(f=>f.args[0].sessionId))
+    assert(!listed().has(id(100)))
+    assert.deepEqual(s.ids(await s.run()),[100,103])
+    assert(listed().has(id(100))&&listed().has(id(103))&&!listed().has(id(110)))
   })
 })
 test('DSH starts on this computer, or waits for the device whose session was open last',async t=>{

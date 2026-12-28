@@ -21,6 +21,7 @@ jobs:
           - {os: ubuntu-latest, dsh: 0.3.0-rc.4}
           - {os: ubuntu-latest, dsh: next}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -28,12 +29,22 @@ jobs:
       - run: npm test
       - run: npm install -g --ignore-scripts pnpm@11.28.5 @deepseek-ai/dsh@${{ matrix.dsh }}
       - run: node test/smoke.mjs
+  compatibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: {node-version: 24.13.0}
+      - run: npm test
+
   server:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -59,3 +70,45 @@ jobs:
           test "$before" = "$(sudo dslink list | cut -f1,2)"
           sudo bash install.sh --uninstall --purge
           ! id dshlab && ! id dshlink && test ! -e /opt/dsh-link
+
+  # A managed SSH host as a user gets it: the package, an ordinary account, its own systemd and a real sshd.
+  host:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: {node-version: 24}
+      - name: Build the package for this kind of computer
+        run: |
+          node host/build.mjs package "$(node -p process.arch)" dist
+          node host/build.mjs list dist
+      - name: An ordinary account that can be signed in to
+        run: |
+          # GitHub's image hands every account the folders of its own user. An ordinary machine does not.
+          sudo sed -i '/^XDG_/d' /etc/environment
+          sudo systemctl start ssh
+          sudo useradd -m -s /bin/bash lab
+          mkdir -p ~/lab/.ssh
+          ssh-keygen -q -t ed25519 -N '' -f ~/lab/.ssh/id_ed25519
+          sudo install -d -m 700 -o lab -g lab /home/lab/.ssh
+          sudo install -m 600 -o lab -g lab ~/lab/.ssh/id_ed25519.pub /home/lab/.ssh/authorized_keys
+      - name: Install, work, stop, start, remove and install again
+        run: DIST=dist SSH_HOME=$HOME/lab node test/ssh-live.mjs lab@127.0.0.1:22 look install mark work again connect marked stop start marked uninstall reinstall marked denied sessions speed uninstall
+      - name: Ten seconds without a network
+        run: DIST=dist SSH_HOME=$HOME/lab LAG=50 node test/ssh-live.mjs lab@127.0.0.1:22 reinstall outage uninstall
+      - name: What a login of that account looks like
+        if: failure()
+        run: |
+          set +e
+          ssh -F none -T -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -i ~/lab/.ssh/id_ed25519 lab@127.0.0.1 \
+            'env | sort; id; ls -ld /run/user/*; systemctl --user show-environment; echo "exit $?"; systemctl --user is-system-running; loginctl --no-pager list-sessions'
+          cat /etc/environment
+          sudo sshd -T | grep -i usepam
+          grep -n systemd /etc/pam.d/*
+          sudo systemctl --no-pager status "user@$(id -u lab).service" systemd-logind
+          sudo journalctl --no-pager -n 60 -u ssh -u systemd-logind -u "user@$(id -u lab).service"

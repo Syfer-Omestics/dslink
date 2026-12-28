@@ -1,14 +1,20 @@
 import {readFileSync,writeFileSync,renameSync,statSync,chownSync,chmodSync,existsSync} from 'node:fs'
 import {execFileSync,spawnSync} from 'node:child_process'
-import {validId} from './wire.js'
+import {randomUUID} from 'node:crypto'
+import {connect} from 'node:net'
+import {plainName} from './wire.js'
 const keysFile=process.env.DSLINK_KEYS??'/home/dshlink/.ssh/authorized_keys'
 const dshHome='/home/dshlab/.dsh'
-const entry=/^restrict,command="\S+ \S+ bridge ([A-Za-z0-9_-]+) (owner|host)" ssh-ed25519 ([A-Za-z0-9+/]{68})(?: .*)?$/
+/* A device is known by its id, a UUID given at registration that stays for as long as its key does. What other
+   devices were allowed to do is recorded under it, so it is never given out again. The name is only a label and may
+   repeat. Devices from before 0.8 have their first name as their id and keep it. */
+const entry=/^restrict,command="\S+ \S+ bridge ([A-Za-z0-9_-]+) (owner|host)(?: ([A-Za-z0-9_-]+))?" ssh-ed25519 ([A-Za-z0-9+/]{68})(?: .*)?$/
 const roles={owner:'客户端',host:'工作区主机'}
 const [cmd,...args]=process.argv.slice(2)
 function check(ok,why){if(!ok)throw Error(why)}
 const lines=()=>readFileSync(keysFile,'utf8').split('\n').filter(Boolean)
-const devices=()=>lines().map(l=>entry.exec(l)).filter(Boolean).map(([,id,role,key])=>({id,role,key}))
+const devices=()=>lines().map(l=>entry.exec(l)).filter(Boolean)
+  .map(([,id,role,label,key])=>({id,role,key,label:label&&plainName(Buffer.from(label,'base64url').toString())||id}))
 function saveKeys(list){
   const like=statSync(keysFile),tmp=keysFile+'.'+process.pid
   writeFileSync(tmp,list.map(l=>l+'\n').join(''),{flag:'wx',mode:0o600})
@@ -16,36 +22,56 @@ function saveKeys(list){
   if(process.getuid()===0)chownSync(tmp,like.uid,like.gid)
   renameSync(tmp,keysFile)
 }
+// The key line in one piece, as it is copied, or as separate words. A name after it may have spaces.
 function parseKey(words){
-  const [type,key,comment,name,...extra]=words.join(' ').trim().split(/\s+/)
+  const line=(words[0]||'').trim().split(/\s+/),[type,key,...comment]=line.length>1?line:words.slice(0,3)
   const raw=/^[A-Za-z0-9+/]{68}$/.test(key||'')?Buffer.from(key,'base64'):Buffer.alloc(0)
-  check(!extra.length&&type==='ssh-ed25519'&&raw.length===51&&raw.readUInt32BE(0)===11&&raw.subarray(4,15).toString()===type&&raw.readUInt32BE(15)===32,
+  check(type==='ssh-ed25519'&&raw.length===51&&raw.readUInt32BE(0)===11&&raw.subarray(4,15).toString()===type&&raw.readUInt32BE(15)===32,
     '公钥无效，请从 设置 → DSLINK 重新复制整条命令')
-  const id=name||comment
-  check(validId(id),'设备名只能包含字母、数字、- 和 _，最长 40 个字符')
-  return {key,id}
+  return {key,label:words.slice(line.length>1?1:3).join(' ').trim()||comment.join(' ')}
 }
+const shown=d=>d.label+(d.id===d.label?'':'（ID '+d.id+'）')
 function register(words){
   const role=words.includes('--host')?'host':'owner'
-  let {key,id}=parseKey(words.filter(w=>w!=='--host'))
+  const {key,label}=parseKey(words.filter(w=>w!=='--host'))
   const all=devices(),known=all.find(d=>d.key===key)
   if(known){
-    check(known.role===role,'该公钥已登记为'+roles[known.role]+' '+known.id)
-    id=known.id
-  }else{
-    check(!all.some(d=>d.id===id),'设备名 '+id+' 已被另一把密钥使用。可在命令末尾加一个新名称')
-    saveKeys([...lines(),`restrict,command="/opt/dsh-link/bin/node /opt/dsh-link/hub/hub.mjs bridge ${id} ${role}" ssh-ed25519 ${key} ${id}`])
+    check(known.role===role,'该公钥已登记为'+roles[known.role]+' '+shown(known))
+    return console.log('设备已登记：'+shown(known)+'\n设备会在几秒内自动连接，无需重启。')
   }
-  console.log((known?'设备已登记：':'登记成功：')+id+'\n设备会在几秒内自动连接，无需重启。')
+  check(label&&plainName(label)===label,'设备名不能为空，最长 40 个字符，不能包含控制字符')
+  const id=randomUUID(),twins=all.filter(d=>d.label===label)
+  // The name travels encoded, so nothing in it can end the quotes or reach a shell.
+  saveKeys([...lines(),`restrict,command="/opt/dsh-link/bin/node /opt/dsh-link/hub/hub.mjs bridge ${id} ${role} ${Buffer.from(label).toString('base64url')}" ssh-ed25519 ${key} ${label}`])
+  console.log('登记成功：'+shown({id,label})+(twins.length?'\n已有 '+twins.length+' 台设备使用这个名称，它们按 ID 区分，互不影响。':'')+'\n设备会在几秒内自动连接，无需重启。')
 }
-const online=id=>spawnSync('pgrep',['-u','dshlink','-f','--',' bridge '+id+' (owner|host)$']).status===0
-function remove(id){
-  const device=devices().find(d=>d.id===id)
-  check(device,'没有名为 '+id+' 的设备')
-  saveKeys(lines().filter(l=>entry.exec(l)?.[1]!==id))
+// Who is there now and under which name. Devices can be renamed at any time, and only the relay hears about it.
+const present=()=>new Promise(ok=>{
+  const socket=connect(process.env.LINK_SOCKET??'/run/dsh-link/relay.sock')
+  let text=''
+  const done=()=>{socket.destroy();try{ok(JSON.parse(text))}catch{ok({})}}
+  socket.setTimeout(3000,done).setEncoding('utf8').on('error',done).on('close',done).on('data',s=>{text+=s})
+  socket.write('{"op":"devices"}\n')
+})
+async function everyone(){
+  const now=await present()
+  return devices().map(d=>({...d,label:plainName(now[d.id]?.name)||d.label,first:d.label,online:now[d.id]?.online===true}))
+}
+const row=d=>[d.label,d.id,roles[d.role],d.online?'在线':'离线'].join('\t')
+async function remove(words){
+  const all=await everyone(),exact=words[0]==='--id',want=words.slice(exact?1:0).join(' ').trim()
+  const key=/^ssh-ed25519 ([A-Za-z0-9+/]{68})(?: |$)/.exec(want)?.[1]
+  const full=/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(want)
+  // A device chooses its name, so a name that looks like the id of another one never counts.
+  const hits=all.filter(d=>key?d.key===key:exact||full?d.id===want:
+    [d.id,d.label,d.first].includes(want)||/^[0-9a-f-]{8,}$/.test(want)&&d.id.startsWith(want))
+  check(hits.length,'没有名称或 ID 为 '+want+' 的设备。运行 dslink list 查看')
+  check(hits.length===1,'有 '+hits.length+' 台设备符合 '+want+'，没有移除任何一台。请改用 dslink remove --id 加上第二列的 ID：\n'+hits.map(row).join('\n'))
+  const [device]=hits
+  saveKeys(lines().filter(l=>entry.exec(l)?.[1]!==device.id))
   // The key is gone, so ending its live bridge cannot be followed by a reconnect.
-  if(process.getuid()===0)spawnSync('pkill',['-u','dshlink','-f','--',' bridge '+id+' (owner|host)$'])
-  console.log('已移除并断开：'+id)
+  if(process.getuid()===0)spawnSync('pkill',['-u','dshlink','-f','--',' bridge '+device.id+' (owner|host)( [A-Za-z0-9_-]+)?$'])
+  console.log('已移除并断开：'+shown(device))
 }
 const isPrivate=ip=>/^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|f[cde]|::1)/i.test(ip)
 function address(){
@@ -83,16 +109,16 @@ function model([url,id,context='128000']){
 }
 try{
   if(cmd==='register'&&args.length)register(args)
-  else if(cmd==='list'&&!args.length)for(const {id,role} of devices())console.log([id,roles[role],online(id)?'在线':'离线'].join('\t'))
-  else if(cmd==='remove'&&args.length===1)remove(args[0])
+  else if(cmd==='list'&&!args.length)for(const d of await everyone())console.log(row(d))
+  else if(cmd==='remove'&&args.length)await remove(args)
   else if(cmd==='address'&&!args.length)address()
   else if(cmd==='model'&&args.length<=3)model(args)
   else{
     console.log(`dslink address                         显示客户端要填写的连接地址
-dslink register '公钥' [设备名]         登记客户端
+dslink register '公钥' [设备名]         登记客户端，设备名可以重复
 dslink register --host '公钥' [设备名]  登记另一台工作区主机
-dslink list                            列出设备及在线状态
-dslink remove 设备名                    移除并断开设备
+dslink list                            列出设备：名称、ID、类型、在线状态
+dslink remove 设备名或ID                移除并断开设备，重名时用 --id 加上 ID
 dslink model                           为云端工作区配置 DeepSeek 官方 API
 dslink model 接口地址 模型ID [上下文]    配置兼容 OpenAI 的接口`)
     if(cmd&&cmd!=='help')process.exitCode=2

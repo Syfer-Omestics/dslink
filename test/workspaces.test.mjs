@@ -76,3 +76,24 @@ test('a list is answered with what the other device does not have yet',()=>{
   assert.deepEqual([next.items,next.gone],[[{...one,running:true}],['s2']]);assert.notEqual(next.stamps.s1,all.stamps.s1)
   for(const known of [undefined,null,[],'x',{s1:7,__proto__:{s2:all.stamps.s2}}])assert.equal(sessionChanges([one,two],known).items.length,2)
 })
+
+test('paging survives deletions and reordering and retains focus across refresh',async()=>{
+  const {sessionPage}=await import('../plugin/catalog.js')
+  const rows=Array.from({length:60},(_,i)=>({sessionId:'s'+i,updatedAt:i}))
+  const registry={pinnedSessionIds:['s5'],archivedSessionIds:[],list:()=>[{id:'project',sessionIds:['s1','s2','s3']}]}
+  const page=(known,opts)=>sessionPage(rows,known,opts,registry)
+  const initial=page({},{size:5,focus:'s0'})
+  assert.deepEqual(initial.items.map(x=>x.sessionId),['s0','s5','s59','s58','s57'])
+  assert.deepEqual(page({},{size:3,focus:['s0','s7']}).items.map(x=>x.sessionId),['s7','s0','s5'])
+  rows[3].updatedAt=90
+  rows.pop()
+  const next=page(initial.stamps,{size:2,next:true,workspace:'project'})
+  assert.deepEqual(next.items.map(x=>x.sessionId),['s3','s2'])
+  assert.deepEqual(next.gone,['s59'])
+  const known={...initial.stamps,...next.stamps}
+  delete known.s59
+  rows[0].running=true
+  const diff=page(known,{size:4})
+  assert.deepEqual(diff.items.map(x=>x.sessionId),['s0'])
+  assert.equal(page({},{size:500}).items.length,50)
+})

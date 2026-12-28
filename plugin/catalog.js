@@ -32,12 +32,12 @@ export function sessionChanges(items,known){
 }
 
 // Same encrypted, fixed-destination tunnel as the Web client, without opening a browser.
-function ask(dial,op,fields) {
+export function ask(dial,op,fields,signal) {
   const id=randomBytes(16).toString('hex')
   return new Promise((resolve,reject)=>{
     const req=http.request({path:'/api/dsh-link',method:'POST',headers:{
       host:'127.0.0.1',connection:'close','content-type':'application/json','x-link-action':'1','x-dsh-link':id
-    },createConnection:dial(id),signal:AbortSignal.timeout(12000)},res=>{
+    },createConnection:dial(id),signal:signal?AbortSignal.any([signal,AbortSignal.timeout(12000)]):AbortSignal.timeout(12000)},res=>{
       let size=0
       const chunks=[]
       res.on('error',reject).on('data',b=>{
@@ -61,14 +61,38 @@ export async function readCatalog(dial) {
   if(!Array.isArray(workspaces)||!workspaces.every(w=>isPlainObject(w)&&typeof w.id==='string'&&Array.isArray(w.sessions)))throw Error('incompatible')
   return workspaces
 }
-export async function readSessions(dial,known) {
-  const {items,stamps,gone}=await ask(dial,'sessions',{known})
+export async function readSessions(dial,known,page) {
+  const {items,stamps,gone,more}=await ask(dial,'sessions',{known,page})
   if(!Array.isArray(items)||!isPlainObject(stamps)||!Array.isArray(gone)||!items.every(s=>typeof s?.sessionId==='string'))throw Error('incompatible')
-  return {items,stamps,gone}
+  return {items,stamps,gone,...page&&{more:!!more}}
 }
 // Which versions the other device runs, and what else it understands. DSLINK before 0.6 does not say.
 export async function readAbout(dial) {
   const about=await ask(dial,'about'),version=x=>typeof x==='string'&&x.length<60?cleanLine(x):undefined
   const capabilities=(Array.isArray(about.capabilities)?about.capabilities:[]).filter(x=>typeof x==='string'&&x.length<60).slice(0,50)
-  return {dsh:version(about.dsh),dslink:version(about.dslink),capabilities}
+  return {dsh:version(about.dsh),dslink:version(about.dslink),capabilities,...isPlainObject(about.metrics)&&{metrics:about.metrics}}
+}
+
+// The ids already displayed are the cursor. Timestamps may move while a page
+// is open, so a numeric offset would skip (or duplicate) rows after edits.
+export const PAGES='sessions.pages.v1'
+export function sessionPage(items,known,page,registry){
+  const seen=isPlainObject(known)?known:{}
+  const size=Number.isInteger(page?.size)?Math.max(1,Math.min(page.size,50)):20
+  const pinned=new Set(registry.pinnedSessionIds),archived=new Set(registry.archivedSessionIds)
+  const focus=new Set([page?.focus].flat())
+  const priority=s=>focus.has(s.sessionId)?0:s.parentSessionId?6:archived.has(s.sessionId)?5:
+    pinned.has(s.sessionId)?1:s.running?2:s.blank?4:3
+  const ordered=[...items].sort((a,b)=>priority(a)-priority(b)||b.updatedAt-a.updatedAt||a.sessionId.localeCompare(b.sessionId))
+  const existing=new Set(items.map(s=>s.sessionId))
+  const missing=ordered.filter(s=>!Object.hasOwn(seen,s.sessionId))
+  const project=page?.workspace&&registry.list().find(w=>w.id===page.workspace)
+  const scope=project&&new Set(project.sessionIds)
+  const added=page?.next?(scope?missing.filter(s=>scope.has(s.sessionId)):missing).slice(0,size):
+    ordered.slice(0,size).filter(s=>!Object.hasOwn(seen,s.sessionId))
+  const rows=page?.next?added:[...added,...items.filter(s=>Object.hasOwn(seen,s.sessionId))]
+  const changes=sessionChanges(rows,seen)
+  changes.gone=Object.keys(seen).filter(id=>!existing.has(id))
+  changes.more=missing.length>added.length
+  return changes
 }

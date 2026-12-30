@@ -126,7 +126,7 @@ window.__ModuleLoader__.load({id:'dsh-dslink',factory:require=>{
 
   // DSH versions that were compared and tested to speak the same protocol. A version is only equal to itself
   // until it is added here.
-  const ALIKE=[['0.3.0-rc.4','0.3.0-rc.5']]
+  const ALIKE=[['0.3.0-rc.4','0.3.0-rc.5'],['0.4.0-rc.1','0.4.0-rc.2']]
   const alike=(a,b)=>!!a&&(a===b||ALIKE.some(x=>x.includes(a)&&x.includes(b)))
 
   const blank=()=>({items:[],archived:[],pinned:[]})

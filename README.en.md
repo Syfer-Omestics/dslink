@@ -115,7 +115,7 @@ Projects of other computers appear in the workspace list with the device name be
 
 The 远程设备 (remote devices) section shows the state of each device. The folder icon beside it adds a directory of another computer.
 
-- **Versions have to match.** Projects join the workspace list when both computers run the same DSH version. 0.3.0-rc.4 and 0.3.0-rc.5 also work together, 0.4 and 0.3 do not. Otherwise they are listed under 远程设备 and open in a window of their own, with everything still available.
+- **Versions have to match.** Projects join the workspace list when both computers run the same DSH version. 0.3.0-rc.4 and 0.3.0-rc.5 also work together, and so do 0.4.0-rc.1 and 0.4.0-rc.2 since DSLINK 0.8.1. 0.4 and 0.3 do not. Otherwise they are listed under 远程设备 and open in a window of their own, with everything still available.
 - **Search.** With DSH 0.4 the sidebar search covers the conversations of every connected device. Results of a slow device follow the others.
 - **Several folders.** A workspace of DSH 0.4 can have more than one folder. To add one to a workspace of another computer, enter its absolute path there. It is saved at once.
 - **Two-way access.** For a cloud connection, allow the other device and start sharing on both computers. Cloud sharing stays on after a restart until you stop it.
@@ -190,7 +190,7 @@ To upgrade the server, run the server installation command again. Devices, data 
 - `--join ADDRESS --name gpu-01` adds this machine to an existing hub as a workspace host. It needs no public IP.
 - `--uninstall` removes the program and keeps your data. Add `--purge` to delete the data too.
 
-> **Back up cloud workspace data before upgrading.** Since 0.7.0, running the installer again upgrades an existing cloud workspace to DSH 0.4.0-rc.1. DSH 0.4 converts workspace records. DSH 0.3 cannot open the converted records.
+> **Back up cloud workspace data before upgrading.** Since 0.7.0, running the installer again upgrades an existing cloud workspace to DSH 0.4. DSH 0.4 converts workspace records. DSH 0.3 cannot open the converted records.
 
 **Upgrading from 0.6**: upgrade one computer at a time. The relay needs no upgrade. Remote previews need 0.7 on both computers, everything else works as before. To do without them, turn off both switches under 设置 → DSLINK → 开发预览. Sessions, terminals and pairings are not affected.
 

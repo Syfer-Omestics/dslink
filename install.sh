@@ -5,7 +5,7 @@
 set -euo pipefail
 
 repo=Syfer-Omestics/dslink
-dsh_version=0.4.0-rc.1
+dsh_version=0.4.0-rc.2
 pnpm_version=11.28.5
 node_version=24.24.0
 base=/opt/dsh-link

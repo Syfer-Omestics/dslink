@@ -10,7 +10,7 @@ import {tmpdir} from 'node:os'
 import {dirname,join,resolve} from 'node:path'
 import {fileURLToPath} from 'node:url'
 const root=dirname(dirname(fileURLToPath(import.meta.url)))
-export const NODE='24.24.0',DSH='0.4.0-rc.1',PNPM='11.28.5'
+export const NODE='24.24.0',DSH='0.4.0-rc.2',PNPM='11.28.5'
 // The format of DSH's session database in this DSH. Another number means an update cannot be undone by going back.
 export const DATA=3
 const DIGESTS={x64:'dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937',arm64:'b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8'}

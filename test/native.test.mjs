@@ -183,7 +183,8 @@ test('only matching DSH versions are merged, also after an upgrade in between',a
   s.view.versions[B]='3';b.cut();b.down=false
   await until('window again',()=>s.native.list()[0].mode==='window'&&!s.order().includes('wb · b'))
 })
-for(const [mine,theirs] of [['0.3.0-rc.4','0.3.0-rc.5'],['0.3.0-rc.5','0.3.0-rc.4']])
+for(const [mine,theirs,unknown] of [['0.3.0-rc.4','0.3.0-rc.5','0.3.0-rc.6'],['0.3.0-rc.5','0.3.0-rc.4','0.3.0-rc.6'],
+  ['0.4.0-rc.1','0.4.0-rc.2','0.4.0-rc.3'],['0.4.0-rc.2','0.4.0-rc.1','0.3.0-rc.5']])
   test(`DSH ${mine} merges ${theirs}, and still sets an unknown version apart`,async t=>{
     const a=dsh('a',{spaces:[space('wa')]}),b=dsh('b',{sessions:[row(2)],spaces:[space('wb',2)]})
     const s=setup(t,{local:a,others:[[B,b]],version:mine})
@@ -196,9 +197,9 @@ for(const [mine,theirs] of [['0.3.0-rc.4','0.3.0-rc.5'],['0.3.0-rc.5','0.3.0-rc.
     await until('connected again',()=>streams()>before)
     assert.equal(s.native.list()[0].mode,'native')
     assert(s.order().includes('wb · b'))
-    s.view.versions[B]='0.3.0-rc.6';b.cut();b.down=false
+    s.view.versions[B]=unknown;b.cut();b.down=false
     await until('window',()=>s.native.list()[0].mode==='window'&&!s.order().includes('wb · b'))
-    assert.match(s.native.list()[0].note,/0\.3\.0-rc\.6/)
+    assert(s.native.list()[0].note.includes(unknown))
   })
 test('workspaces of several computers can be mixed, and each keeps its own order',async t=>{
   const a=dsh('a',{spaces:[space('a1'),space('a2')]}),b=dsh('b',{spaces:[space('b1'),space('b2')]})
